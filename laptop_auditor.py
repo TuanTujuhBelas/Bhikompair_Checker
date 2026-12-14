@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Bhikompair_Checker v2.3 — Owner by BHIKOMPAIR
+Bhikompair_Checker v2.4 — Owner by BHIKOMPAIR
 =============================================
 Aplikasi diagnostik laptop & PC Desktop berbasis Python (Zero external pip dependencies):
 1. Skor Kesehatan Keseluruhan (0-100%) + Deteksi Kondisi Mengkhawatirkan:
@@ -14,14 +14,18 @@ Aplikasi diagnostik laptop & PC Desktop berbasis Python (Zero external pip depen
 3. Audit Kerusakan & Driver (Device Manager Error + Solusi, SMART Disk, Event Log)
 4. Analisis Arsitektur & Rekomendasi Windows (UEFI/Legacy, TPM 2.0, Secure Boot, GPT/MBR)
 5. Lookup Online & Export Laporan HTML/TXT
+6. Diagnosis & Solusi: menjelaskan TIAP masalah (Event Log, BSOD, Baterai, Disk, Suhu, RAM,
+   Driver, Windows) beserta kemungkinan penyebab dan langkah perbaikannya.
 """
 
 import base64
 import ctypes
 import datetime
 import json
+import multiprocessing
 import os
 import platform
+import re
 import subprocess
 import tempfile
 import threading
@@ -39,7 +43,7 @@ except ImportError:
     winsound = None
 
 
-APP_TITLE = "Bhikompair_Checker v2.3 — Owner by BHIKOMPAIR"
+APP_TITLE = "Bhikompair_Checker v2.4 — Owner by BHIKOMPAIR"
 IS_WINDOWS = platform.system().lower() == "windows"
 
 PNP_ERROR_SOLUTIONS = {
@@ -53,12 +57,239 @@ PNP_ERROR_SOLUTIONS = {
     43: "Hardware melaporkan masalah (Code 43). Sering terjadi pada GPU/USB rusak atau solderan bermasalah!",
     45: "Perangkat saat ini tidak terhubung ke komputer.",
     52: "Windows tidak dapat memverifikasi tanda tangan digital driver (Driver Signature).",
+    3: "Driver korup atau RAM sistem kurang. Uninstall perangkat lalu Scan for hardware changes.",
+    14: "Perangkat butuh restart agar berfungsi. Restart laptop/PC.",
+    19: "Konfigurasi registry perangkat rusak. Uninstall perangkat & driver, lalu install ulang driver resmi.",
+    24: "Perangkat tidak ada / tidak terdeteksi benar atau driver belum lengkap. Cek fisik & install driver chipset.",
+    39: "Windows gagal memuat driver (driver korup/hilang). Install ulang driver resmi vendor.",
+    48: "Driver diblokir karena diketahui bermasalah. Unduh versi driver terbaru dari vendor.",
 }
+
+# Kode Device Manager yang bukan kerusakan (dinonaktifkan user / perangkat sedang tidak terpasang)
+PNP_NON_FAULT_CODES = {22, 45}
 
 SMBIOS_MEM_TYPE = {
     20: "DDR", 21: "DDR2", 24: "DDR3", 26: "DDR4", 27: "LPDDR",
     28: "LPDDR2", 29: "LPDDR3", 30: "LPDDR4", 34: "DDR5", 35: "LPDDR5",
 }
+# Fallback Win32_PhysicalMemory.MemoryType (BIOS lama sering mengisi SMBIOSMemoryType = 0)
+LEGACY_MEM_TYPE = {20: "DDR", 21: "DDR2", 24: "DDR3", 26: "DDR4"}
+
+# Chassis type SMBIOS untuk PC Desktop / Tower / All-in-One / Mini PC
+DESKTOP_CHASSIS = {3, 4, 5, 6, 7, 13, 15, 16, 24, 35, 36}
+
+# ---------------- TINGKAT KEPARAHAN (dipakai di Diagnosis & Solusi) ----------------
+SEV_KRITIS, SEV_TINDAKAN, SEV_PERHATIAN, SEV_INFO, SEV_OK = 0, 1, 2, 3, 4
+SEV_LABEL = {
+    SEV_KRITIS: "🔴 KRITIS", SEV_TINDAKAN: "🟠 PERLU TINDAKAN", SEV_PERHATIAN: "🟡 PERHATIAN",
+    SEV_INFO: "ℹ INFO", SEV_OK: "✅ OK",
+}
+CAT_LABEL = {
+    "hardware": "Hardware", "driver": "Driver", "windows": "Windows/Software",
+    "noise": "Noise (aman diabaikan)", "lainnya": "Lainnya",
+}
+
+# ---------------- DATABASE KODE BLUE SCREEN (BugCheck) ----------------
+_SOL_RAM = "Tes RAM: tombol 'Tes Fisik RAM (mdsched)' atau MemTest86; lepas-pasang & bersihkan pin RAM, tes satu keping bergantian."
+_SOL_DRV = "Update driver chipset, GPU, Wi-Fi & storage dari situs resmi vendor laptop (bukan driver booster)."
+_SOL_SFC = "Jalankan sebagai Admin: 'DISM /Online /Cleanup-Image /RestoreHealth' lalu 'sfc /scannow'."
+_SOL_DISK = "Cek SMART disk (Tab 2 / CrystalDiskInfo), backup data penting, jalankan 'chkdsk C: /f' (Admin)."
+_SOL_HEAT = "Cek suhu saat Stress CPU; bersihkan kipas & heatsink, ganti thermal paste bila > 2 tahun."
+_SOL_OC = "Kembalikan BIOS ke default (matikan overclock / undervolt / XMP-EXPO) lalu update BIOS."
+
+BUGCHECK_KB = {
+    0x0A: ("IRQL_NOT_LESS_OR_EQUAL", "Driver bermasalah atau RAM tidak stabil.", [_SOL_DRV, _SOL_RAM]),
+    0x19: ("BAD_POOL_HEADER", "Driver merusak memori kernel / RAM.", [_SOL_DRV, _SOL_RAM]),
+    0x1A: ("MEMORY_MANAGEMENT", "Sangat sering karena RAM rusak / tidak cocok.", [_SOL_RAM, _SOL_OC]),
+    0x1E: ("KMODE_EXCEPTION_NOT_HANDLED", "Driver mode-kernel crash.", [_SOL_DRV, _SOL_SFC]),
+    0x3B: ("SYSTEM_SERVICE_EXCEPTION", "Driver (sering GPU/antivirus) atau file sistem korup.", [_SOL_DRV, _SOL_SFC]),
+    0x50: ("PAGE_FAULT_IN_NONPAGED_AREA", "RAM, driver, atau antivirus pihak ketiga.", [_SOL_RAM, _SOL_DRV]),
+    0x77: ("KERNEL_STACK_INPAGE_ERROR", "Gagal membaca data dari disk (disk/kabel bermasalah).", [_SOL_DISK]),
+    0x7A: ("KERNEL_DATA_INPAGE_ERROR", "Disk/SSD bad sector, kabel/slot disk, atau RAM.", [_SOL_DISK, _SOL_RAM]),
+    0x7B: ("INACCESSIBLE_BOOT_DEVICE", "Windows tidak bisa membaca disk boot (mode AHCI/RAID berubah atau disk rusak).", ["Cek mode SATA (AHCI/RST) di BIOS jangan diubah-ubah.", _SOL_DISK]),
+    0x7E: ("SYSTEM_THREAD_EXCEPTION_NOT_HANDLED", "Driver crash.", [_SOL_DRV]),
+    0x7F: ("UNEXPECTED_KERNEL_MODE_TRAP", "Hardware: RAM, CPU, atau overheat.", [_SOL_RAM, _SOL_HEAT]),
+    0x9F: ("DRIVER_POWER_STATE_FAILURE", "Driver gagal saat sleep/hibernate/bangun.", [_SOL_DRV, "Matikan Fast Startup: Control Panel > Power Options > Choose what the power buttons do."]),
+    0xC2: ("BAD_POOL_CALLER", "Driver bermasalah.", [_SOL_DRV]),
+    0xC5: ("DRIVER_CORRUPTED_EXPOOL", "Driver merusak memori.", [_SOL_DRV]),
+    0xD1: ("DRIVER_IRQL_NOT_LESS_OR_EQUAL", "Driver (sering Wi-Fi/LAN/USB/antivirus).", [_SOL_DRV]),
+    0xEA: ("THREAD_STUCK_IN_DEVICE_DRIVER", "Driver/GPU macet.", ["Clean install driver GPU (DDU).", _SOL_HEAT]),
+    0xEF: ("CRITICAL_PROCESS_DIED", "File sistem Windows korup atau disk bermasalah.", [_SOL_SFC, _SOL_DISK]),
+    0xF4: ("CRITICAL_OBJECT_TERMINATION", "Disk/SSD gagal merespons.", [_SOL_DISK, "Update firmware SSD dengan tool vendor SSD."]),
+    0x101: ("CLOCK_WATCHDOG_TIMEOUT", "CPU tidak merespons (overclock/undervolt, BIOS, atau CPU bermasalah).", [_SOL_OC, _SOL_HEAT]),
+    0x116: ("VIDEO_TDR_FAILURE", "Driver/GPU berhenti merespons (driver, overheat GPU, atau GPU rusak).", ["Clean install driver GPU (DDU) dari situs NVIDIA/AMD/Intel/vendor laptop.", _SOL_HEAT]),
+    0x117: ("VIDEO_TDR_TIMEOUT_DETECTED", "GPU timeout.", ["Clean install driver GPU (DDU).", _SOL_HEAT]),
+    0x119: ("VIDEO_SCHEDULER_INTERNAL_ERROR", "Driver GPU / file sistem.", ["Clean install driver GPU (DDU).", _SOL_SFC]),
+    0x124: ("WHEA_UNCORRECTABLE_ERROR", "Error HARDWARE fatal: CPU, RAM, overheat, voltase atau overclock.", [_SOL_HEAT, _SOL_OC, _SOL_RAM, "Jika tetap terjadi saat BIOS default & suhu normal: indikasi CPU/motherboard rusak (unit second: sebaiknya hindari)."]),
+    0x133: ("DPC_WATCHDOG_VIOLATION", "Driver storage / firmware SSD.", ["Update firmware SSD & driver chipset/Intel RST.", _SOL_DRV]),
+    0x139: ("KERNEL_SECURITY_CHECK_FAILURE", "Driver, RAM, atau file sistem korup.", [_SOL_DRV, _SOL_RAM, _SOL_SFC]),
+    0x154: ("UNEXPECTED_STORE_EXCEPTION", "Disk/SSD atau antivirus pihak ketiga.", [_SOL_DISK]),
+    0x1CA: ("SYNTHETIC_WATCHDOG_TIMEOUT", "Sistem membeku (driver/firmware).", [_SOL_DRV, _SOL_OC]),
+}
+
+# ---------------- DATABASE EVENT LOG (Provider, ID) ----------------
+# value: (kategori, tingkat, judul, [solusi])
+_EV_STORAGE_RESET = ("driver", SEV_TINDAKAN, "Storage tidak merespons & di-reset (SSD/HDD hang sesaat)", [
+    "Update firmware SSD (Samsung Magician / WD Dashboard / Crucial Storage Executive / tool vendor).",
+    "Update driver chipset & Intel RST/AMD storage dari situs vendor laptop.",
+    "Power Options > Change advanced > PCI Express > Link State Power Management = Off.",
+    _SOL_DISK,
+])
+_EV_DCOM = ("noise", SEV_INFO, "DCOM (10016/10010/10005) — error bawaan Windows", [
+    "Aman diabaikan. Muncul di hampir semua PC Windows dan bukan tanda kerusakan.",
+])
+EVENT_KB = {
+    ("microsoft-windows-kernel-power", 41): ("hardware", SEV_TINDAKAN, "Kernel-Power 41: mati / restart tidak normal", [
+        "Lihat analisis 'Mati Mendadak' (kode BugCheck) di bawah untuk penyebab spesifik."]),
+    ("eventlog", 6008): ("hardware", SEV_PERHATIAN, "Shutdown sebelumnya tidak normal (mati mendadak)", [
+        "Lihat analisis 'Mati Mendadak' di bawah. Jika sengaja tekan tombol power lama, abaikan."]),
+    ("microsoft-windows-wer-systemerrorreporting", 1001): ("hardware", SEV_TINDAKAN, "Blue Screen (BSOD) tercatat", [
+        "Lihat kode BugCheck & solusinya pada analisis BSOD."]),
+    ("bugcheck", 1001): ("hardware", SEV_TINDAKAN, "Blue Screen (BSOD) tercatat", ["Lihat kode BugCheck & solusinya pada analisis BSOD."]),
+    ("microsoft-windows-whea-logger", 17): ("hardware", SEV_PERHATIAN, "WHEA 17: error PCIe terkoreksi (jalur GPU/NVMe/Wi-Fi)", [
+        "Update BIOS & driver chipset dari situs vendor.",
+        "Power Options > PCI Express > Link State Power Management = Off.",
+        "Jika ribuan kali: pasang ulang SSD NVMe/GPU — bisa slot/komponen bermasalah."]),
+    ("microsoft-windows-whea-logger", 18): ("hardware", SEV_KRITIS, "WHEA 18: Machine Check FATAL (CPU/Cache/Bus)", [
+        _SOL_HEAT, _SOL_OC, "Jika tetap muncul: indikasi CPU/motherboard rusak (unit second: sebaiknya hindari)."]),
+    ("microsoft-windows-whea-logger", 19): ("hardware", SEV_PERHATIAN, "WHEA 19: error CPU terkoreksi", [_SOL_OC, _SOL_HEAT]),
+    ("microsoft-windows-whea-logger", 47): ("hardware", SEV_TINDAKAN, "WHEA 47: error RAM terkoreksi", [
+        _SOL_RAM, "Matikan XMP/EXPO di BIOS. Ganti keping RAM yang terbukti error."]),
+    ("microsoft-windows-whea-logger", None): ("hardware", SEV_TINDAKAN, "WHEA: hardware melaporkan error", [_SOL_HEAT, _SOL_OC, _SOL_RAM]),
+    ("disk", 7): ("hardware", SEV_KRITIS, "Disk: BAD BLOCK (sektor rusak)", [
+        "BACKUP data penting SEKARANG.", _SOL_DISK, "Rencanakan ganti SSD/HDD."]),
+    ("disk", 11): ("hardware", SEV_TINDAKAN, "Disk: error controller / koneksi disk", [
+        "Cek kabel/port SATA atau slot M.2; untuk disk eksternal ganti kabel/port USB.",
+        "Update driver storage/chipset & firmware SSD."]),
+    ("disk", 51): ("hardware", SEV_PERHATIAN, "Disk: error saat paging", [_SOL_DISK, "Update firmware SSD."]),
+    ("disk", 153): ("hardware", SEV_PERHATIAN, "Disk: operasi I/O diulang (retry)", [_SOL_DISK, "Update firmware SSD & driver storage."]),
+    ("disk", 154): ("hardware", SEV_KRITIS, "Disk: I/O gagal karena hardware error", ["BACKUP data SEKARANG.", _SOL_DISK]),
+    ("disk", 157): ("noise", SEV_INFO, "Disk dicabut tanpa 'Safely Remove' (flashdisk/HDD eksternal)", ["Aman jika memang mencabut USB."]),
+    ("ntfs", 55): ("windows", SEV_TINDAKAN, "NTFS: struktur file system rusak", ["Jalankan 'chkdsk C: /f' sebagai Admin lalu restart.", _SOL_DISK]),
+    ("microsoft-windows-ntfs", 55): ("windows", SEV_TINDAKAN, "NTFS: struktur file system rusak", ["Jalankan 'chkdsk C: /f' sebagai Admin lalu restart.", _SOL_DISK]),
+    ("ntfs", 98): ("windows", SEV_PERHATIAN, "NTFS: volume perlu diperiksa", ["Jalankan 'chkdsk /f' pada drive terkait (Admin)."]),
+    ("microsoft-windows-ntfs", 98): ("windows", SEV_PERHATIAN, "NTFS: volume perlu diperiksa", ["Jalankan 'chkdsk /f' pada drive terkait (Admin)."]),
+    ("volmgr", 161): ("windows", SEV_INFO, "Gagal membuat file dump saat crash", ["Set Paging File ke 'System managed size' agar BSOD bisa dianalisis."]),
+    ("volmgr", 46): ("windows", SEV_INFO, "Crash dump tidak aktif", ["Set Paging File ke 'System managed size'."]),
+    ("microsoft-windows-kernel-processor-power", 37): ("hardware", SEV_PERHATIAN, "CPU di-throttle (diperlambat) oleh firmware", [
+        "Sering karena PANAS atau adaptor charger kurang watt / bukan original.",
+        _SOL_HEAT, "Sesekali saat mode hemat baterai itu normal."]),
+    ("microsoft-windows-resource-exhaustion-detector", 2004): ("hardware", SEV_TINDAKAN, "RAM / virtual memory hampir habis", [
+        "Tutup aplikasi berat; cek Task Manager > Memory.",
+        "Set Paging File 'System managed size'.", "Tambah/upgrade RAM (lihat Analisis Potensi Upgrade di Tab 1)."]),
+    ("display", 4101): ("driver", SEV_TINDAKAN, "Driver GPU berhenti merespons lalu dipulihkan (layar kedip/hitam)", [
+        "Clean install driver GPU (DDU) dari situs resmi.", _SOL_HEAT,
+        "Jika sering + muncul artefak/garis: indikasi GPU/VRAM bermasalah."]),
+    ("nvlddmkm", None): ("driver", SEV_TINDAKAN, "Error driver NVIDIA", ["Clean install driver NVIDIA (DDU).", _SOL_HEAT, "Kembalikan clock GPU ke default."]),
+    ("amdkmdag", None): ("driver", SEV_TINDAKAN, "Error driver AMD Radeon", ["Clean install driver AMD (DDU).", _SOL_HEAT]),
+    ("amdwddmg", None): ("driver", SEV_TINDAKAN, "Error driver AMD Radeon", ["Clean install driver AMD (DDU).", _SOL_HEAT]),
+    ("microsoft-windows-kernel-pnp", 219): ("noise", SEV_INFO, "Driver gagal dimuat saat boot (umumnya WUDFRd/perangkat virtual)", [
+        "Biasanya aman. Jika ada perangkat tidak berfungsi, cek bagian Driver/Device Manager."]),
+    ("microsoft-windows-kernel-pnp", 411): ("driver", SEV_PERHATIAN, "Masalah saat memulai perangkat", [_SOL_DRV]),
+    ("service control manager", None): ("windows", SEV_INFO, "Service Windows/aplikasi gagal start atau crash", [
+        "Umumnya masalah software, bukan hardware. Jika service yang sama terus muncul, update/reinstall aplikasinya."]),
+    ("microsoft-windows-distributedcom", None): _EV_DCOM,
+    ("distributedcom", None): _EV_DCOM,
+    ("microsoft-windows-dns-client", 1014): ("noise", SEV_INFO, "DNS timeout", ["Aman jika internet berjalan normal."]),
+    ("microsoft-windows-time-service", None): ("noise", SEV_INFO, "Sinkronisasi jam gagal", ["Aman; biasanya terjadi saat offline."]),
+    ("microsoft-windows-windowsupdateclient", 20): ("windows", SEV_PERHATIAN, "Instalasi Windows Update gagal", [
+        "Restart lalu jalankan Windows Update lagi.",
+        "Settings > System > Troubleshoot > Windows Update.", _SOL_SFC,
+        "Error 0x80073D02 = aplikasi Store sedang dipakai (aman, akan terpasang nanti)."]),
+    ("microsoft-windows-bits-client", 16398): ("windows", SEV_PERHATIAN, "BITS: batas job download penuh (ada updater yang menumpuk job)", [
+        "Buka Command Prompt lalu ketik: bitsadmin /reset   (bersihkan job user ini).",
+        "Sebagai Admin untuk semua user: bitsadmin /reset /allusers",
+        "Update/reinstall aplikasi updater penyebab (sering: Visual Studio Installer, Office, Edge)."]),
+    ("microsoft-windows-bits-client", None): ("noise", SEV_INFO, "BITS (layanan download latar)", ["Umumnya aman."]),
+    ("microsoft-windows-bitlocker-driver", None): ("windows", SEV_PERHATIAN, "BitLocker: error membaca kunci saat restart", [
+        "Pastikan Recovery Key BitLocker tersimpan (aka.ms/myrecoverykey / akun Microsoft).",
+        "Unit second: minta penjual mematikan BitLocker / pastikan Anda memegang recovery key, kalau tidak data bisa terkunci."]),
+    ("microsoft-windows-windows firewall with advanced security", None): ("noise", SEV_INFO, "Firewall: gagal baca konfigurasi saat boot", ["Umumnya aman."]),
+    ("microsoft-windows-wlan-autoconfig", None): ("driver", SEV_INFO, "Wi-Fi putus / koneksi terbatas", [
+        "Update driver Wi-Fi; Device Manager > adapter Wi-Fi > Power Management > hilangkan centang hemat daya.",
+        "Jika hanya di satu router: masalah ada di router/sinyal."]),
+    ("tcpip", 4231): ("windows", SEV_PERHATIAN, "Port jaringan habis (ada aplikasi bocor koneksi)", ["Restart; cek aplikasi dengan 'netstat -ano' yang membuka ribuan koneksi."]),
+    ("tcpip", 4266): ("windows", SEV_PERHATIAN, "Port jaringan habis (ada aplikasi bocor koneksi)", ["Restart; cek aplikasi dengan 'netstat -ano' yang membuka ribuan koneksi."]),
+    ("tcpip", None): ("noise", SEV_INFO, "Log jaringan TCP/IP", ["Umumnya aman."]),
+    ("microsoft-windows-hyper-v-hypervisor", None): ("noise", SEV_INFO, "Info Hyper-V", ["Aman diabaikan."]),
+    ("microsoft-windows-deviceassociationservice", None): ("noise", SEV_INFO, "Pairing perangkat gagal", ["Aman diabaikan."]),
+    ("microsoft-windows-tpm-wmi", None): ("windows", SEV_PERHATIAN, "TPM/Secure Boot: sertifikat atau kunci perlu diperbarui", [
+        "Jalankan Windows Update sampai tuntas & update BIOS/UEFI dari situs vendor.",
+        "Sertifikat Secure Boot Microsoft 2011 sudah kedaluwarsa sejak 2026; BIOS lama perlu update."]),
+    ("acpi", None): ("driver", SEV_PERHATIAN, "Error ACPI / BIOS", ["Update BIOS & driver chipset dari situs vendor."]),
+}
+# Prefix provider (driver Wi-Fi / storage pihak ketiga)
+EVENT_PREFIX_KB = [
+    (("stornvme", "storahci", "iastor"), _EV_STORAGE_RESET),
+    (("netwtw", "netwbw", "rtwlan", "athw", "mtkwl", "qcwlan", "bcmwl"), ("noise", SEV_INFO, "Log driver Wi-Fi (umumnya informasi)", [
+        "Aman jika Wi-Fi lancar. Jika sering putus: update driver Wi-Fi dari situs vendor."])),
+]
+
+
+def lookup_event(provider: str, eid, level) -> tuple:
+    p = (provider or "").lower()
+    for key in ((p, eid), (p, None)):
+        if key in EVENT_KB:
+            return EVENT_KB[key]
+    for prefixes, info in EVENT_PREFIX_KB:
+        if p.startswith(prefixes):
+            return info
+    sev = SEV_PERHATIAN if level in (1, 2) else SEV_INFO
+    return ("lainnya", sev, "Belum ada di database Bhikompair", [
+        f"Cari online: \"{provider} Event ID {eid}\" untuk penjelasan detail."])
+
+
+def parse_bugcheck(text) -> int | None:
+    m = re.search(r"0x[0-9a-fA-F]{1,8}", str(text or ""))
+    return int(m.group(0), 16) if m else None
+
+
+def bugcheck_info(code: int) -> tuple:
+    name, cause, sols = BUGCHECK_KB.get(code, (f"0x{code:08X}", "Kode belum ada di database.", [
+        f"Cari online: \"bugcheck 0x{code:08X}\" atau analisis file minidump (C:\\Windows\\Minidump) dengan WinDbg/BlueScreenView."]))
+    return name, cause, sols
+
+
+# Event Log 14 hari: dikelompokkan per (Provider, ID) + contoh pesan, kode BugCheck, aplikasi crash,
+# dan tanda log pernah dihapus. Group-Object dipakai agar .Message (lambat) hanya dibaca 1x per grup.
+PS_EVENT_SCRIPT = r"""
+$since = (Get-Date).AddDays(-14)
+$sys = @(Get-WinEvent -FilterHashtable @{LogName='System'; Level=1,2,3; StartTime=$since} -MaxEvents 5000 -ErrorAction SilentlyContinue)
+$groups = @($sys | Group-Object ProviderName, Id | Sort-Object Count -Descending | Select-Object -First 80 | ForEach-Object {
+    $f = $_.Group[0]
+    $msg = "$(("$($f.Message)" -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1))".Trim()
+    [PSCustomObject]@{
+        Provider = $f.ProviderName; Id = $f.Id; Level = $f.Level; Count = $_.Count
+        Last = $f.TimeCreated.ToString('yyyy-MM-dd HH:mm')
+        Msg = $msg.Substring(0, [math]::Min(150, $msg.Length))
+    }
+})
+$kp = @($sys | Where-Object { $_.ProviderName -eq 'Microsoft-Windows-Kernel-Power' -and $_.Id -eq 41 })
+$bs = @($sys | Where-Object { ($_.ProviderName -eq 'Microsoft-Windows-WER-SystemErrorReporting' -or $_.ProviderName -eq 'BugCheck') -and $_.Id -eq 1001 })
+$app = @(Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='Application Error','Application Hang'; StartTime=$since} -MaxEvents 2000 -ErrorAction SilentlyContinue)
+$oldest = Get-WinEvent -LogName System -MaxEvents 1 -Oldest -ErrorAction SilentlyContinue
+[PSCustomObject]@{
+    Total = $sys.Count
+    Critical = @($sys | Where-Object { $_.Level -eq 1 }).Count
+    Errors = @($sys | Where-Object { $_.Level -eq 2 }).Count
+    Warnings = @($sys | Where-Object { $_.Level -eq 3 }).Count
+    Groups = $groups
+    KernelPower41 = $kp.Count
+    KP41_Codes = @($kp | ForEach-Object { try { [int64]$_.Properties[0].Value } catch { 0 } })
+    BSOD_BugCheck = $bs.Count
+    BugChecks = @($bs | Select-Object -First 10 | ForEach-Object { "$($_.TimeCreated.ToString('yyyy-MM-dd HH:mm'))|$($_.Properties[0].Value)" })
+    WHEA_HardwareError = @($sys | Where-Object { $_.ProviderName -eq 'Microsoft-Windows-WHEA-Logger' -and $_.Level -le 2 }).Count
+    WHEA_Corrected = @($sys | Where-Object { $_.ProviderName -eq 'Microsoft-Windows-WHEA-Logger' -and $_.Level -eq 3 }).Count
+    Disk_Error = @($sys | Where-Object { $_.ProviderName -eq 'disk' -and $_.Level -le 2 -and $_.Id -ne 157 }).Count
+    App_Crash = @($app | Where-Object { $_.Id -eq 1000 }).Count
+    App_Hang = @($app | Where-Object { $_.Id -eq 1002 }).Count
+    AppTop = @($app | Group-Object { "$($_.Id)|$($_.Properties[0].Value)|$(if ($_.Id -eq 1000) { $_.Properties[3].Value })" } |
+        Sort-Object Count -Descending | Select-Object -First 6 | ForEach-Object { [PSCustomObject]@{ Key = $_.Name; Count = $_.Count } })
+    Oldest = if ($oldest) { $oldest.TimeCreated.ToString('yyyy-MM-dd HH:mm') } else { $null }
+    OldestDays = if ($oldest) { [math]::Round(((Get-Date) - $oldest.TimeCreated).TotalDays, 1) } else { $null }
+    Cleared = @(Get-WinEvent -FilterHashtable @{LogName='System'; Id=104; StartTime=$since} -ErrorAction SilentlyContinue).Count
+}
+"""
 
 
 def is_admin() -> bool:
@@ -90,6 +321,7 @@ def run_ps(command: str, timeout: int = 25) -> tuple[bool, str]:
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=timeout, startupinfo=startupinfo,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         out = (proc.stdout or "").strip()
         err = (proc.stderr or "").strip()
@@ -103,18 +335,55 @@ def run_ps(command: str, timeout: int = 25) -> tuple[bool, str]:
 def run_ps_json(command: str, timeout: int = 25):
     wrapped = f"& {{\n{command}\n}} | ConvertTo-Json -Depth 4 -Compress"
     ok, out = run_ps(wrapped, timeout=timeout)
-    if not ok or not out:
+    if not out:
         return None, out
-    try:
-        return json.loads(out), ""
-    except json.JSONDecodeError as e:
-        return None, f"Gagal parse JSON: {e}"
+    # Satu error non-fatal di PowerShell (mis. 1 properti WMI kosong) membuat exit code != 0
+    # walau JSON tetap lengkap -> tetap coba parse output sebelum dianggap gagal.
+    start = min([i for i in (out.find("{"), out.find("[")) if i >= 0], default=-1)
+    candidates = [out] + ([out[start:]] if start > 0 else [])
+    for cand in candidates:
+        try:
+            return json.loads(cand), ""
+        except json.JSONDecodeError:
+            continue
+    return None, (out if not ok else "Gagal parse JSON dari PowerShell.")
 
 
 def ensure_list(data):
     if data is None:
         return []
     return data if isinstance(data, list) else [data]
+
+
+def to_float(val, default=None):
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def get_firmware_type() -> str:
+    """UEFI / Legacy tanpa butuh hak Admin (kernel32!GetFirmwareType)."""
+    if not IS_WINDOWS:
+        return "Unknown"
+    try:
+        ft = ctypes.c_uint(0)
+        if ctypes.windll.kernel32.GetFirmwareType(ctypes.byref(ft)):
+            return {1: "Legacy BIOS", 2: "UEFI"}.get(ft.value, "Unknown")
+    except Exception:
+        pass
+    return "Unknown"
+
+
+def _cpu_burn(seconds: float) -> int:
+    """Dijalankan di proses terpisah agar benar-benar memakai semua core (tidak terkunci GIL)."""
+    stop_at = time.time() + seconds
+    cnt, x = 0, 1.0001
+    while time.time() < stop_at:
+        for _ in range(5000):
+            x = (x * 1.000001) % 999999.1
+        cnt += 5000
+    return cnt
 
 
 class DeadPixelTester:
@@ -143,6 +412,7 @@ class DeadPixelTester:
         self.win.bind("h", self.toggle_hint)
         self.win.bind("H", self.toggle_hint)
         self._render()
+        self.win.focus_force()  # tanpa ini tombol Spasi/ESC tidak terbaca sampai layar diklik
 
     def _render(self):
         name, bg, fg = self.COLORS[self.index]
@@ -201,7 +471,8 @@ class KeyboardTester:
             header, text="Tekan tombol keyboard satu per satu. Tombol hijau = berfungsi normal.",
             fg="#F8FAFC", bg="#1E293B", font=("Segoe UI", 11, "bold"),
         ).pack(side="left")
-        ttk.Button(header, text="Reset", command=self.reset).pack(side="right")
+        # takefocus=False: kalau tombol Reset bisa fokus, Tab lalu Spasi akan me-reset hasil tes
+        ttk.Button(header, text="Reset", command=self.reset, takefocus=False).pack(side="right")
 
         board = tk.Frame(self.win, bg="#1E293B")
         board.pack(expand=True, fill="both", padx=15, pady=10)
@@ -229,6 +500,7 @@ class KeyboardTester:
         if ks in self.buttons:
             self.buttons[ks].configure(bg="#16A34A", fg="#FFFFFF")
         self.last_var.set(f"Tombol terakhir: {event.keysym} (code={event.keycode}) | Total unik: {len(self.pressed_keys)}")
+        return "break"  # cegah Tab/Alt/F10 memindahkan fokus atau membuka menu
 
     def reset(self):
         self.pressed_keys.clear()
@@ -251,7 +523,10 @@ class LaptopAuditorApp:
             "specs": {}, "battery": {}, "drivers": {}, "storage": [],
             "volumes": [], "thermals": {}, "windows_health": {},
             "events": {}, "architecture": {}, "recommendation": {}, "health_score": {},
+            "diagnosis": [],
         }
+        self._busy_lock = threading.Lock()
+        self._task_running = False
         self._setup_style()
         self._build_ui()
         threading.Thread(target=self._update_internet_badge, daemon=True).start()
@@ -368,16 +643,33 @@ class LaptopAuditorApp:
         self.tab_audit = ttk.Frame(self.notebook)
         self.tab_os = ttk.Frame(self.notebook)
         self.tab_checklist = ttk.Frame(self.notebook)
+        self.tab_diag = ttk.Frame(self.notebook)
 
         self.notebook.add(self.tab_second, text="1. Cek Hardware, RAM & Tes Fisik")
         self.notebook.add(self.tab_audit, text="2. Audit Overheat, Disk, Driver & Windows")
         self.notebook.add(self.tab_os, text="3. Arsitektur & Rekomendasi Windows")
         self.notebook.add(self.tab_checklist, text="4. Checklist Transaksi Second")
+        self.notebook.add(self.tab_diag, text="5. 🩺 Diagnosis & Solusi")
 
         self._build_tab_second()
         self._build_tab_audit()
         self._build_tab_os()
         self._build_tab_checklist()
+        self._build_tab_diag()
+
+    def _build_tab_diag(self):
+        ctrl = ttk.Frame(self.tab_diag, padding=8)
+        ctrl.pack(fill="x")
+        ttk.Label(
+            ctrl, text="Daftar masalah yang ditemukan, kemungkinan penyebab & langkah solusi (urut dari paling parah).",
+            font=("Segoe UI", 10, "bold"),
+        ).pack(side="left", padx=4)
+        ttk.Button(ctrl, text="📊 Buka Battery Report Lengkap", command=self.open_battery_report).pack(side="right", padx=3)
+        self.txt_diag = scrolledtext.ScrolledText(self.tab_diag, font=("Consolas", 10), bg="#FFFFFF", fg="#0F172A", padx=10, pady=8)
+        self.txt_diag.pack(expand=True, fill="both", padx=10, pady=(0, 10))
+        for tag, color in [("s0", "#B91C1C"), ("s1", "#C2410C"), ("s2", "#A16207"), ("s3", "#0369A1"), ("s4", "#15803D")]:
+            self.txt_diag.tag_configure(tag, foreground=color, font=("Consolas", 10, "bold"))
+        self.txt_diag.insert("end", "Jalankan pemeriksaan (tombol ▶ di atas) untuk melihat diagnosis & solusi tiap masalah.\n")
 
     def _build_tab_second(self):
         ctrl = ttk.Frame(self.tab_second, padding=8)
@@ -492,8 +784,29 @@ class LaptopAuditorApp:
     def _set_status(self, msg: str, busy: bool = False):
         def _do():
             self.status_var.set(msg)
-            self.progress.start(12) if busy else self.progress.stop()
+            if busy:
+                self.progress.start(12)
+            elif not self._task_running:  # jangan hentikan animasi di tengah 'Jalankan Semua'
+                self.progress.stop()
         self.root.after(0, _do)
+
+    def _run_task(self, fn, *args):
+        """Jalankan scan di thread terpisah; tolak jika scan lain masih berjalan (hindari data tabrakan)."""
+        if not self._busy_lock.acquire(blocking=False):
+            messagebox.showinfo("Masih Berjalan", "Pemeriksaan lain masih berjalan. Tunggu sampai selesai.")
+            return
+
+        def _wrap():
+            self._task_running = True
+            try:
+                fn(*args)
+            except Exception as e:
+                self._set_status(f"Terjadi error: {e}")
+            finally:
+                self._task_running = False
+                self._busy_lock.release()
+                self.root.after(0, self.progress.stop)
+        threading.Thread(target=_wrap, daemon=True).start()
 
     def _write_text(self, widget: scrolledtext.ScrolledText, content: str):
         def _do():
@@ -511,10 +824,27 @@ class LaptopAuditorApp:
         if messagebox.askyesno(
             "Perbaiki File Sistem Windows",
             "Ini akan membuka Command Prompt untuk menjalankan:\n"
-            "sfc /scannow\n\n"
+            "DISM /Online /Cleanup-Image /RestoreHealth  (perbaiki sumber file Windows, butuh internet)\n"
+            "sfc /scannow  (perbaiki file sistem)\n\n"
             "Pastikan Bhikompair_Checker dibuka sebagai Administrator agar perintah berjalan penuh. Lanjutkan?",
         ):
-            subprocess.Popen('cmd /k "echo Menjalankan SFC /SCANNOW... && sfc /scannow"', creationflags=subprocess.CREATE_NEW_CONSOLE)
+            subprocess.Popen(
+                'cmd /k "echo [1/2] DISM RestoreHealth... && DISM /Online /Cleanup-Image /RestoreHealth'
+                ' & echo. & echo [2/2] SFC /SCANNOW... & sfc /scannow"',
+                creationflags=subprocess.CREATE_NEW_CONSOLE,
+            )
+
+    def open_battery_report(self):
+        if not IS_WINDOWS:
+            return
+        def _worker():
+            path = os.path.join(tempfile.gettempdir(), "Bhikompair_battery_report.html")
+            ok, out = run_ps(f'powercfg /batteryreport /output "{path}"', timeout=30)
+            if os.path.exists(path):
+                webbrowser.open(path)
+            else:
+                self.root.after(0, lambda: messagebox.showwarning("Battery Report", f"Gagal membuat battery report.\n{out}"))
+        threading.Thread(target=_worker, daemon=True).start()
 
     def test_speaker(self):
         if winsound:
@@ -528,27 +858,44 @@ class LaptopAuditorApp:
 
     def run_cpu_stress(self):
         def _worker():
-            self._set_status("Stress Test CPU berjalan (15 detik)...", busy=True)
+            self._set_status("Stress Test CPU berjalan (30 detik, semua core)...", busy=True)
             cores = os.cpu_count() or 4
-            stop_at = time.time() + 15
-            results = [0] * cores
-
-            def _burn(idx):
-                cnt, x = 0, 1.0001
-                while time.time() < stop_at:
-                    x = (x * 1.000001) % 999999.1
-                    cnt += 1
-                results[idx] = cnt
-
-            threads = [threading.Thread(target=_burn, args=(i,), daemon=True) for i in range(cores)]
-            for t in threads:
-                t.start()
-            for t in threads:
-                t.join()
-
+            t_before = self._read_cpu_temp()
+            try:
+                # Proses terpisah per core -> beban 100% sungguhan (thread Python terkunci GIL ≈ 1 core saja)
+                with multiprocessing.Pool(processes=cores) as pool:
+                    results = pool.map(_cpu_burn, [30] * cores)
+            except Exception as e:
+                self._set_status("Stress Test CPU gagal.", busy=False)
+                self.root.after(0, lambda: messagebox.showerror("Stress Test", f"Gagal menjalankan stress test: {e}"))
+                return
+            t_after = self._read_cpu_temp()
             self._set_status("Stress Test CPU selesai.", busy=False)
-            self.root.after(0, lambda: messagebox.showinfo("Stress Test Selesai", f"Stress test {cores} thread selesai tanpa crash.\nTotal iterasi: {sum(results):,}"))
+            msg = [f"Stress test {cores} proses (semua core) selesai tanpa crash.", f"Total iterasi: {sum(results):,}"]
+            if t_before is not None or t_after is not None:
+                msg.append(f"Suhu Thermal Zone: sebelum {t_before if t_before is not None else '-'}°C -> sesudah {t_after if t_after is not None else '-'}°C")
+                if t_after is not None and t_after >= 90:
+                    msg.append("🔥 OVERHEAT saat beban penuh! Bersihkan kipas/heatsink & ganti thermal paste.")
+            else:
+                msg.append("Sensor suhu dikunci vendor: rasakan hembusan angin kipas (harus kencang & panas, bukan diam).")
+            msg.append("Jika laptop mati/restart saat tes: indikasi overheat, adaptor/baterai lemah, atau VRM bermasalah.")
+            self.root.after(0, lambda: messagebox.showinfo("Stress Test Selesai", "\n".join(msg)))
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _read_cpu_temp(self):
+        ps_therm = """
+        $tz = Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction SilentlyContinue
+        if (-not $tz) { $tz = Get-CimInstance Win32_PerfFormattedData_Counters_ThermalZoneInformation -ErrorAction SilentlyContinue }
+        @($tz | ForEach-Object {
+            $raw = if ($_.CurrentTemperature) { $_.CurrentTemperature } elseif ($_.HighPrecisionTemperature) { $_.HighPrecisionTemperature / 10 } elseif ($_.Temperature) { $_.Temperature } else { $null }
+            if ($raw -and $raw -gt 2000) { [math]::Round(($raw / 10) - 273.15, 1) }
+            elseif ($raw -and $raw -gt 200) { [math]::Round($raw - 273.15, 1) }
+            elseif ($raw) { $raw }
+        })
+        """
+        t_raw, _ = run_ps_json(ps_therm, timeout=15)
+        temps = [float(x) for x in ensure_list(t_raw) if isinstance(x, (int, float)) and 15 <= float(x) <= 125]
+        return max(temps) if temps else None
 
     # ---------------- OVERALL HEALTH SCORE ----------------
     def _compute_overall_health(self):
@@ -562,29 +909,30 @@ class LaptopAuditorApp:
         disks = self.audit_data.get("storage") or []
         vols = self.audit_data.get("volumes") or []
         c_vol = next((v for v in vols if str(v.get("Drive", "")).upper().startswith("C:")), None)
-        c_full_warn = bool(c_vol and (float(c_vol.get("UsedPct", 0)) >= 90 or float(c_vol.get("FreeGB", 999)) < 15))
+        c_full_warn = bool(c_vol and (to_float(c_vol.get("UsedPct"), 0) >= 90 or to_float(c_vol.get("FreeGB"), 999) < 15))
 
         if not disks:
             disk_pts = 15
             reasons.append("Storage: Info SMART terbatas (+15/25)")
         else:
-            unhealthy = any(d.get("HealthStatus") != "Healthy" for d in disks)
-            has_ssd = any(d.get("MediaType") == "SSD" for d in disks)
-            max_wear = max((d.get("WearPct") or 0) for d in disks)
+            unhealthy = any(d.get("HealthStatus") not in ("Healthy", "Unknown", "") for d in disks)
+            has_ssd = any(d.get("MediaType") in ("SSD", "SCM") or d.get("BusType") == "NVMe" for d in disks)
+            has_hdd = any(d.get("MediaType") == "HDD" for d in disks)
+            max_wear = max((to_float(d.get("WearPct"), 0) for d in disks), default=0)
             if unhealthy:
                 disk_pts = 0
                 reasons.append("BAHAYA: Ada disk tidak sehat / SMART Warning (0/25)")
-            elif not has_ssd:
+            elif has_hdd and not has_ssd:
                 disk_pts = 18
                 reasons.append("Masih HDD, disarankan upgrade SSD (+18/25)")
             elif max_wear >= 70:
                 disk_pts = 12
-                reasons.append(f"SSD mulai aus ({max_wear}%) (+12/25)")
+                reasons.append(f"SSD mulai aus ({max_wear:.0f}%) (+12/25)")
             else:
                 disk_pts = 25
 
-        if c_full_warn and disk_pts > 5:
-            disk_pts -= 5
+        if c_full_warn:
+            disk_pts = max(0, disk_pts - 5)
             reasons.append(f"Disk C: hampir penuh ({c_vol.get('UsedPct')}%, sisa {c_vol.get('FreeGB')} GB) (-5)")
         score += disk_pts
 
@@ -599,7 +947,10 @@ class LaptopAuditorApp:
         ssd_temp = therm.get("max_ssd_c")
         is_overheat = (cpu_temp is not None and cpu_temp >= 85) or (ssd_temp is not None and ssd_temp >= 70)
 
-        if whea > 0 or d_err > 0:
+        if not evt:
+            stab_pts = 15
+            reasons.append("Event log tidak terbaca (+15/25)")
+        elif whea > 0 or d_err > 0:
             stab_pts = 0
             reasons.append(f"BAHAYA: Ada Hardware/Disk Error di log ({whea} WHEA, {d_err} Disk) (0/25)")
         elif bsod >= 3:
@@ -614,9 +965,9 @@ class LaptopAuditorApp:
         else:
             stab_pts = 25
 
-        if is_overheat and stab_pts > 0:
+        if is_overheat:
             stab_pts = max(0, stab_pts - 10)
-            reasons.append(f"OVERHEAT terdeteksi (CPU: {cpu_temp}°C, SSD: {ssd_temp}°C) (-10)")
+            reasons.append(f"OVERHEAT terdeteksi (CPU: {cpu_temp if cpu_temp is not None else '-'}°C, SSD: {ssd_temp if ssd_temp is not None else '-'}°C) (-10)")
         score += stab_pts
 
         # 3. Baterai (20 poin - normalisasi untuk PC Desktop)
@@ -648,9 +999,13 @@ class LaptopAuditorApp:
         drv = self.audit_data.get("drivers") or {}
         winh = self.audit_data.get("windows_health") or {}
         devs = ensure_list(drv.get("Devices"))
-        err_cnt = drv.get("TotalErrors", 0)
+        # Code 22 (dinonaktifkan) & 45 (tidak tersambung) bukan kerusakan -> tidak mengurangi skor
+        err_cnt = sum(1 for d in devs if d.get("ConfigManagerErrorCode") not in PNP_NON_FAULT_CODES)
         has_code43 = any(d.get("ConfigManagerErrorCode") == 43 for d in devs)
-        if has_code43:
+        if not drv:
+            drv_pts = 10
+            reasons.append("Driver tidak terbaca (+10/15)")
+        elif has_code43:
             drv_pts = 0
             reasons.append("BAHAYA: Ada Device Error Code 43 / indikasi hardware rusak (0/15)")
         elif err_cnt >= 3:
@@ -669,25 +1024,33 @@ class LaptopAuditorApp:
 
         # 5. RAM: Kapasitas & Beban Pemakaian (15 poin)
         specs = self.audit_data.get("specs") or {}
-        ram_gb = float(specs.get("TotalRAM_GB") or 0)
-        free_ram = float(specs.get("FreeRAM_GB") or 0)
-        ram_used_pct = round(((ram_gb - free_ram) / ram_gb) * 100, 1) if ram_gb > 0 else 0
-        if ram_gb >= 8:
+        usable_gb = to_float(specs.get("TotalRAM_GB"), 0)
+        free_ram = to_float(specs.get("FreeRAM_GB"), 0)
+        # Pakai kapasitas TERPASANG (jumlah keping). TotalPhysicalMemory selalu < terpasang karena
+        # sebagian dipakai iGPU/BIOS, sehingga laptop 8 GB terbaca ~7.7 GB dan dulu dianggap "pas-pasan".
+        ram_gb = to_float(specs.get("InstalledRAM_GB"), 0) or usable_gb
+        ram_used_pct = round(((usable_gb - free_ram) / usable_gb) * 100, 1) if usable_gb > 0 else 0
+        if ram_gb <= 0:
+            ram_pts = 0
+            max_possible -= 15
+            reasons.append("RAM tidak terbaca (kategori RAM tidak dinilai)")
+        elif ram_gb >= 7.5:
             ram_pts = 15
-        elif ram_gb >= 4:
+        elif ram_gb >= 3.5:
             ram_pts = 10
-            reasons.append(f"RAM {ram_gb} GB pas-pasan, disarankan 8+ GB (+10/15)")
+            reasons.append(f"RAM {ram_gb:g} GB pas-pasan, disarankan 8+ GB (+10/15)")
         else:
             ram_pts = 4
-            reasons.append(f"RAM sangat kecil ({ram_gb} GB) (+4/15)")
+            reasons.append(f"RAM sangat kecil ({ram_gb:g} GB) (+4/15)")
 
-        if ram_used_pct >= 88 and ram_pts > 3:
+        if ram_gb > 0 and ram_used_pct >= 88 and ram_pts > 3:
             ram_pts -= 3
             reasons.append(f"RAM tidak kuat/hampir penuh ({ram_used_pct}% terpakai saat ini) (-3)")
         score += ram_pts
 
-        if max_possible != 100:
+        if max_possible != 100 and max_possible > 0:
             score = round((score / max_possible) * 100)
+        score = max(0, min(100, score))
 
         if score >= 85:
             verdict, bg, pct_fg = "🟢 SEHAT (Layak Bungkus!)", "#14532D", "#4ADE80"
@@ -699,6 +1062,8 @@ class LaptopAuditorApp:
             verdict, bg, pct_fg = "🔴 INI BAHAYA EUY! (Risiko Tinggi / Sebaiknya Hindari)", "#7F1D1D", "#F87171"
 
         detail_txt = " | ".join(reasons) if reasons else "Semua komponen utama (Storage, Disk, Suhu, Stabilitas, Driver, Windows, RAM) dalam kondisi prima!"
+        if reasons:
+            detail_txt += "  ➜ Penjelasan & solusi lengkap: Tab 5 'Diagnosis & Solusi'."
         self.audit_data["health_score"] = {"score": score, "verdict": verdict, "detail": detail_txt}
 
         def _apply():
@@ -721,10 +1086,11 @@ class LaptopAuditorApp:
         manu = str(specs.get("Manufacturer", "")).strip()
         model = str(specs.get("Model", "")).strip()
         cpu = str(specs.get("CPU_Name", "")).strip()
+        bat_part = str((self.audit_data.get("battery") or {}).get("part_name") or "").strip()
 
         win = tk.Toplevel(self.root)
         win.title("Bhikompair_Checker — Lookup Online")
-        win.geometry("540x320")
+        win.geometry("540x370")
         win.configure(bg="#F8FAFC")
         tk.Label(win, text="🌐 Pencarian Informasi & Driver Resmi Online", font=("Segoe UI", 12, "bold"), bg="#F8FAFC").pack(anchor="w", padx=16, pady=(14, 6))
         tk.Label(win, text=f"Perangkat: {manu or '-'} {model or '-'}\nCPU: {cpu or '-'}", bg="#F8FAFC", fg="#475569", justify="left").pack(anchor="w", padx=16, pady=(0, 12))
@@ -733,13 +1099,18 @@ class LaptopAuditorApp:
             ("🔎 Cari Halaman Driver Resmi Vendor Unit Ini", f"https://www.google.com/search?q={urllib.parse.quote(f'{manu} {model} official drivers support')}"),
             ("🧠 Cek Maksimal Upgrade RAM & Slot Unit Ini Online", f"https://www.google.com/search?q={urllib.parse.quote(f'{manu} {model} max ram upgrade spec')}"),
             ("⚙ Cek Spesifikasi Lengkap Prosesor (Intel/AMD)", f"https://www.google.com/search?q={urllib.parse.quote(f'{cpu} specifications')}"),
+            ("🔋 Cari Baterai Pengganti (sesuai Part Number)", f"https://www.google.com/search?q={urllib.parse.quote(f'baterai {manu} {model} {bat_part} original'.strip())}"),
             ("🪟 Daftar CPU Resmi Didukung Windows 11 (Microsoft)", "https://learn.microsoft.com/en-us/windows-hardware/design/minimum/supported/windows-11-supported-intel-processors"),
         ]:
             ttk.Button(win, text=label, command=lambda u=url: webbrowser.open(u)).pack(fill="x", padx=16, pady=4)
 
     # ---------------- SCAN 1: HARDWARE, RAM, BATERAI & WIFI ----------------
     def scan_specs_and_battery(self):
-        threading.Thread(target=self._do_scan_specs_and_battery, daemon=True).start()
+        self._run_task(self._scan_one, self._do_scan_specs_and_battery)
+
+    def _scan_one(self, fn):
+        fn()
+        self._build_diagnosis()
 
     def _do_scan_specs_and_battery(self):
         self._set_status("Memindai CPU, detail slot RAM, baterai & Wi-Fi...", busy=True)
@@ -764,6 +1135,7 @@ class LaptopAuditorApp:
             Manufacturer = $cs.Manufacturer; Model = $cs.Model
             ChassisTypes = if ($enc -and $enc.ChassisTypes) { @($enc.ChassisTypes) } else { @() }
             TotalRAM_GB = [math]::Round($cs.TotalPhysicalMemory / 1GB, 2)
+            InstalledRAM_GB = [math]::Round((($ram | Measure-Object -Property Capacity -Sum).Sum) / 1GB, 2)
             FreeRAM_GB = [math]::Round($os.FreePhysicalMemory / 1MB, 2)
             TotalSlots = if ($ramArr) { $ramArr.MemoryDevices } else { 0 }
             MaxCapGB = if ($ramArr -and $ramArr.MaxCapacity) { [math]::Round($ramArr.MaxCapacity / 1MB, 0) } else { 0 }
@@ -772,8 +1144,8 @@ class LaptopAuditorApp:
             RAM_Sticks = @($ram | ForEach-Object {
                 [PSCustomObject]@{
                     Slot = $_.DeviceLocator; CapacityGB = [math]::Round($_.Capacity / 1GB, 2)
-                    SpeedMHz = $_.ConfiguredClockSpeed; MemType = $_.SMBIOSMemoryType
-                    Manufacturer = $_.Manufacturer; PartNumber = ($_.PartNumber).Trim()
+                    SpeedMHz = $_.ConfiguredClockSpeed; MemType = $_.SMBIOSMemoryType; LegacyType = $_.MemoryType
+                    Manufacturer = "$($_.Manufacturer)".Trim(); PartNumber = "$($_.PartNumber)".Trim()
                 }
             })
             GPUs = @($gpu | ForEach-Object {
@@ -788,23 +1160,24 @@ class LaptopAuditorApp:
         data, err = run_ps_json(ps_script, timeout=30)
         if data:
             chassis = ensure_list(data.get("ChassisTypes"))
-            is_desktop = any(c in {3, 4, 5, 6, 7, 15, 16, 35, 36} for c in chassis)
+            is_desktop = any(c in DESKTOP_CHASSIS for c in chassis)
             data["IsDesktop"] = is_desktop
             self.audit_data["specs"] = data
 
             sticks = ensure_list(data.get("RAM_Sticks"))
             used_slots = len(sticks)
-            total_slots = data.get("TotalSlots") or used_slots
-            total_ram = float(data.get("TotalRAM_GB") or 0)
-            free_ram = float(data.get("FreeRAM_GB") or 0)
-            max_cap = data.get("MaxCapGB", 0)
-            ram_used_pct = round(((total_ram - free_ram) / total_ram) * 100, 1) if total_ram > 0 else 0
+            total_slots = max(int(data.get("TotalSlots") or 0), used_slots)
+            usable_ram = to_float(data.get("TotalRAM_GB"), 0)
+            total_ram = to_float(data.get("InstalledRAM_GB"), 0) or usable_ram  # kapasitas terpasang
+            free_ram = to_float(data.get("FreeRAM_GB"), 0)
+            max_cap = data.get("MaxCapGB") or 0
+            ram_used_pct = round(((usable_ram - free_ram) / usable_ram) * 100, 1) if usable_ram > 0 else 0
 
             def _fill_ram():
                 for row in self.tree_ram.get_children():
                     self.tree_ram.delete(row)
                 for s in sticks:
-                    mtype = SMBIOS_MEM_TYPE.get(s.get("MemType"), f"Type {s.get('MemType')}")
+                    mtype = SMBIOS_MEM_TYPE.get(s.get("MemType")) or LEGACY_MEM_TYPE.get(s.get("LegacyType")) or "Tidak terbaca"
                     self.tree_ram.insert("", "end", values=(s.get("Slot"), f"{s.get('CapacityGB')} GB", mtype, f"{s.get('SpeedMHz')} MHz", s.get("Manufacturer"), s.get("PartNumber")))
                 for i in range(max(0, total_slots - used_slots)):
                     self.tree_ram.insert("", "end", values=(f"Slot Kosong #{i+1}", "0 GB (Tersedia)", "-", "-", "-", "-"))
@@ -812,8 +1185,8 @@ class LaptopAuditorApp:
 
             self._set_card("hw", f"{data.get('Manufacturer')} {data.get('Model')}\n{data.get('CPU_Cores')}C/{data.get('CPU_Threads')}T", "#0284C7")
             ram_warn = " (BERAT!)" if ram_used_pct >= 88 else ""
-            ram_color = "#DC2626" if (total_ram < 4 or ram_used_pct >= 90) else ("#D97706" if (total_ram < 8 or ram_used_pct >= 80) else "#16A34A")
-            self._set_card("ram", f"{total_ram} GB (Terpakai {ram_used_pct}%){ram_warn}\nSlot: {used_slots}/{total_slots}", ram_color)
+            ram_color = "#DC2626" if (total_ram < 3.5 or ram_used_pct >= 90) else ("#D97706" if (total_ram < 7.5 or ram_used_pct >= 80) else "#16A34A")
+            self._set_card("ram", f"{total_ram:g} GB (Terpakai {ram_used_pct}%){ram_warn}\nSlot: {used_slots}/{total_slots}", ram_color)
 
             dev_label = "PC Desktop / Tower" if is_desktop else "Laptop / Notebook"
             lines += [
@@ -827,10 +1200,11 @@ class LaptopAuditorApp:
                 f"  CPU            : {data.get('CPU_Name')}",
                 f"  Core / Thread  : {data.get('CPU_Cores')} Cores / {data.get('CPU_Threads')} Threads @ {data.get('CPU_MaxClockMHz')} MHz",
                 f"\n[MEMORI (RAM) & ANALISIS BEBAN]",
-                f"  Total / Bebas  : {total_ram} GB / {free_ram} GB tersedia (Terpakai {ram_used_pct}%)",
-                f"  Slot Terpakai  : {used_slots} dari {total_slots} slot (Maks. Board: {max_cap} GB)",
+                f"  Terpasang      : {total_ram:g} GB (dapat dipakai Windows {usable_ram} GB, sisanya untuk iGPU/sistem)",
+                f"  Bebas Saat Ini : {free_ram} GB (Terpakai {ram_used_pct}%)",
+                f"  Slot Terpakai  : {used_slots} dari {total_slots} slot (Maks. Board: {max_cap or 'tidak terbaca'} GB)",
             ]
-            if ram_used_pct >= 85 or total_ram < 8:
+            if ram_used_pct >= 85 or total_ram < 7.5:
                 lines.append("  ⚠ PERINGATAN RAM: Kapasitas/beban RAM tergolong berat untuk multitasking modern!")
             lines.append("\n[KARTU GRAFIS (GPU) & LAYAR]")
             for g in ensure_list(data.get("GPUs")):
@@ -838,7 +1212,7 @@ class LaptopAuditorApp:
             lines.append("\n[ANALISIS POTENSI UPGRADE]")
             if total_slots > used_slots:
                 lines.append(f"  - RAM : BISA UPGRADE (Tersedia {total_slots - used_slots} slot kosong, maks. board {max_cap} GB)")
-            elif max_cap and total_ram < float(max_cap):
+            elif max_cap and total_ram < to_float(max_cap, 0):
                 lines.append(f"  - RAM : Slot penuh ({used_slots}/{total_slots}), bisa upgrade dengan tukar keping lebih besar (maks. {max_cap} GB)")
             else:
                 lines.append(f"  - RAM : Sudah maksimal / Onboard ({total_ram} GB, {used_slots}/{total_slots} slot)")
@@ -850,16 +1224,20 @@ class LaptopAuditorApp:
         lines.append("\n[KESEHATAN BATERAI]")
         if bat.get("present"):
             hpct = bat.get("health_pct")
-            bcolor = "#16A34A" if isinstance(hpct, (int, float)) and hpct >= 80 else ("#D97706" if isinstance(hpct, (int, float)) and hpct >= 60 else "#DC2626")
-            self._set_card("bat", f"{hpct}% ({bat.get('status')})\n{bat.get('verdict')}", bcolor)
+            has_h = isinstance(hpct, (int, float))
+            bcolor = "#16A34A" if has_h and hpct >= 80 else ("#D97706" if has_h and hpct >= 60 else ("#DC2626" if has_h else "#64748B"))
+            card_h = f"{hpct}%" if has_h else "Kesehatan N/A"
+            self._set_card("bat", f"{card_h} (isi {bat.get('status')})\n{bat.get('verdict')}", bcolor)
             lines += [
-                f"  Status         : {bat.get('status')}",
-                f"  Design Cap     : {bat.get('design_mwh')} mWh",
-                f"  Full Charge    : {bat.get('full_mwh')} mWh",
-                f"  Battery Health : {hpct}% -> {bat.get('verdict')}",
+                f"  Part / Nama    : {bat.get('part_name') or '-'} ({bat.get('vendor') or 'vendor tidak terbaca'})",
+                f"  Isi Saat Ini   : {bat.get('status')} | {bat.get('charge_state')}",
+                f"  Design Cap     : {bat.get('design_mwh') or '-'} mWh",
+                f"  Full Charge    : {bat.get('full_mwh') or '-'} mWh",
+                f"  Battery Health : {card_h} -> {bat.get('verdict')}",
             ]
-            if bat.get("cycle_count") is not None:
+            if bat.get("cycle_count"):
                 lines.append(f"  Cycle Count    : {bat.get('cycle_count')}")
+            lines.append("  ➜ Penjelasan & solusi baterai: lihat Tab 5 'Diagnosis & Solusi'.")
         else:
             is_desk = bool((self.audit_data.get("specs") or {}).get("IsDesktop"))
             self._set_card("bat", "PC Desktop (AC)" if is_desk else "Tidak terdeteksi", "#0284C7" if is_desk else "#64748B")
@@ -870,16 +1248,20 @@ class LaptopAuditorApp:
         self._set_status("Scan hardware, RAM, baterai & Wi-Fi selesai.", busy=False)
 
     def _read_battery_health(self) -> dict:
+        # Catatan: kelas root/wmi Battery* butuh Admin; tanpa Admin fallback ke powercfg /batteryreport
         ps_bat = """
-        $bat = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
-        if (-not $bat) { [PSCustomObject]@{ Present = $false }; return }
-        $static = Get-CimInstance -Namespace root/wmi -ClassName BatteryStaticData -ErrorAction SilentlyContinue | Select-Object -First 1
-        $full = Get-CimInstance -Namespace root/wmi -ClassName BatteryFullChargedCapacity -ErrorAction SilentlyContinue | Select-Object -First 1
+        $all = @(Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue)
+        if ($all.Count -eq 0) { [PSCustomObject]@{ Present = $false }; return }
+        $bat = $all[0]
+        $static = @(Get-CimInstance -Namespace root/wmi -ClassName BatteryStaticData -ErrorAction SilentlyContinue)
+        $full = @(Get-CimInstance -Namespace root/wmi -ClassName BatteryFullChargedCapacity -ErrorAction SilentlyContinue)
         $cycle = Get-CimInstance -Namespace root/wmi -ClassName BatteryCycleCount -ErrorAction SilentlyContinue | Select-Object -First 1
         [PSCustomObject]@{
-            Present = $true; ChargePct = $bat.EstimatedChargeRemaining
-            DesignCap = if ($static) { $static.DesignedCapacity } else { 0 }
-            FullCap = if ($full) { $full.FullChargedCapacity } else { 0 }
+            Present = $true; Count = $all.Count; ChargePct = $bat.EstimatedChargeRemaining
+            BatteryStatus = $bat.BatteryStatus; Name = "$($bat.Name)".Trim()
+            Vendor = if ($static.Count -gt 0) { "$($static[0].ManufactureName)".Trim() } else { '' }
+            DesignCap = [int64](($static | Measure-Object -Property DesignedCapacity -Sum).Sum)
+            FullCap = [int64](($full | Measure-Object -Property FullChargedCapacity -Sum).Sum)
             CycleCount = if ($cycle) { $cycle.CycleCount } else { $null }
         }
         """
@@ -887,21 +1269,34 @@ class LaptopAuditorApp:
         if not b or not b.get("Present"):
             return {"present": False, "message": "Baterai tidak terdeteksi."}
         design, full = int(b.get("DesignCap") or 0), int(b.get("FullCap") or 0)
-        cycle = b.get("CycleCount")
+        cycle = b.get("CycleCount") or None  # 0 = sensor tidak didukung, bukan "0 siklus"
+        part_name, vendor = b.get("Name") or "", b.get("Vendor") or ""
 
-        if design <= 0 or full <= 0:
+        if design <= 0 or full <= 0 or cycle is None:
             try:
                 tmp_xml = os.path.join(tempfile.gettempdir(), "bhikompair_bat.xml")
                 run_ps(f'powercfg /batteryreport /xml /output "{tmp_xml}"', timeout=20)
                 if os.path.exists(tmp_xml):
+                    x_design = x_full = 0
+                    x_cycle = None
                     for elem in ET.parse(tmp_xml).getroot().iter():
                         tag = elem.tag.split("}")[-1]
-                        if tag == "DesignCapacity" and design <= 0 and elem.text and elem.text.isdigit():
-                            design = int(elem.text)
-                        elif tag == "FullChargeCapacity" and full <= 0 and elem.text and elem.text.isdigit():
-                            full = int(elem.text)
-                        elif tag == "CycleCount" and cycle is None and elem.text and elem.text.isdigit():
-                            cycle = int(elem.text)
+                        txt = (elem.text or "").strip()
+                        # Jumlahkan bila laptop punya 2 baterai (mis. ThinkPad internal + eksternal)
+                        if tag == "DesignCapacity" and txt.isdigit():
+                            x_design += int(txt)
+                        elif tag == "FullChargeCapacity" and txt.isdigit():
+                            x_full += int(txt)
+                        elif tag == "CycleCount" and txt.isdigit() and int(txt) > 0:
+                            x_cycle = int(txt)
+                        elif tag == "Id" and txt and not part_name:
+                            part_name = txt
+                        elif tag == "Manufacturer" and txt and not vendor:
+                            vendor = txt
+                    if design <= 0 or full <= 0:
+                        design, full = x_design, x_full
+                    if cycle is None:
+                        cycle = x_cycle
                     try:
                         os.remove(tmp_xml)
                     except OSError:
@@ -910,10 +1305,29 @@ class LaptopAuditorApp:
                 pass
 
         health = round((full / design) * 100, 1) if design > 0 and full > 0 else None
-        verdict = "Tidak terbaca" if health is None else ("SEHAT" if health >= 80 else ("MENURUN" if health >= 60 else "AUS / DROP"))
+        if health is None:
+            verdict = "Tidak terbaca"
+        elif health > 105:
+            verdict = "DATA TIDAK WAJAR"
+        elif health >= 80:
+            verdict = "SEHAT"
+        elif health >= 60:
+            verdict = "MENURUN"
+        elif health >= 40:
+            verdict = "LEMAH - SIAPKAN GANTI"
+        else:
+            verdict = "AUS / DROP - WAJIB GANTI"
+        status_map = {
+            1: "Memakai baterai (discharging)", 2: "Tercolok charger (tidak mengisi)", 3: "Penuh",
+            4: "Low", 5: "Critical", 6: "Mengisi", 7: "Mengisi (High)", 8: "Mengisi (Low)",
+            9: "Mengisi (Critical)", 10: "Tidak diketahui", 11: "Terisi sebagian",
+        }
         return {
-            "present": True, "status": f"{b.get('ChargePct')}%", "design_mwh": design,
-            "full_mwh": full, "health_pct": health if health is not None else "N/A",
+            "present": True, "status": f"{b.get('ChargePct')}%", "charge_pct": b.get("ChargePct"),
+            "battery_status": b.get("BatteryStatus"),
+            "charge_state": status_map.get(b.get("BatteryStatus"), "Tidak diketahui"),
+            "count": b.get("Count") or 1, "part_name": part_name, "vendor": vendor,
+            "design_mwh": design, "full_mwh": full, "health_pct": health if health is not None else "N/A",
             "cycle_count": cycle, "verdict": verdict,
         }
 
@@ -962,7 +1376,7 @@ class LaptopAuditorApp:
 
     # ---------------- SCAN 2: OVERHEAT, DISK PENUH, DRIVER, WINDOWS & EVENT LOG ----------------
     def scan_damage_and_drivers(self):
-        threading.Thread(target=self._do_scan_damage_and_drivers, daemon=True).start()
+        self._run_task(self._scan_one, self._do_scan_damage_and_drivers)
 
     def _do_scan_damage_and_drivers(self):
         self._set_status("Mengaudit overheat, ruang disk, driver, Windows & event log...", busy=True)
@@ -1024,21 +1438,8 @@ class LaptopAuditorApp:
         self._set_card("disk", f"{'Healthy' if all_healthy else 'CEK SMART'} | {c_info}", disk_color if disk_list else "#D97706")
 
         # 2. Penentuan Overheat (CPU Thermal Zone + SSD Temp)
-        ps_therm = """
-        $tz = Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction SilentlyContinue
-        if (-not $tz) { $tz = Get-CimInstance Win32_PerfFormattedData_Counters_ThermalZoneInformation -ErrorAction SilentlyContinue }
-        $temps = @($tz | ForEach-Object {
-            $raw = if ($_.CurrentTemperature) { $_.CurrentTemperature } elseif ($_.Temperature) { $_.Temperature } else { $null }
-            if ($raw -and $raw -gt 2000) { [math]::Round(($raw / 10) - 273.15, 1) }
-            elseif ($raw -and $raw -gt 200) { [math]::Round($raw - 273.15, 1) }
-            elseif ($raw) { $raw }
-        })
-        @($temps)
-        """
-        t_raw, _ = run_ps_json(ps_therm, timeout=15)
-        cpu_temps = [float(x) for x in ensure_list(t_raw) if isinstance(x, (int, float)) and 15 <= float(x) <= 125]
-        ssd_temps = [float(d.get("Temperature")) for d in disk_list if d.get("Temperature") is not None]
-        max_cpu_c = max(cpu_temps) if cpu_temps else None
+        max_cpu_c = self._read_cpu_temp()
+        ssd_temps = [t for t in (to_float(d.get("Temperature")) for d in disk_list) if t is not None and 0 < t < 125]
         max_ssd_c = max(ssd_temps) if ssd_temps else None
         self.audit_data["thermals"] = {"max_cpu_c": max_cpu_c, "max_ssd_c": max_ssd_c}
 
@@ -1069,12 +1470,13 @@ class LaptopAuditorApp:
         lines.append("\n[3. AUDIT DRIVER & DEVICE MANAGER]")
         drv_err_cnt = 0
         if drv:
-            drv_err_cnt = drv.get("TotalErrors", 0)
-            if drv_err_cnt == 0:
+            devs = ensure_list(drv.get("Devices"))
+            drv_err_cnt = sum(1 for d in devs if d.get("ConfigManagerErrorCode") not in PNP_NON_FAULT_CODES)
+            if not devs:
                 lines.append("  ✅ Semua perangkat & driver normal (0 error di Device Manager).")
             else:
-                lines.append(f"  ⚠ Ditemukan {drv_err_cnt} perangkat bermasalah:")
-                for d in ensure_list(drv.get("Devices")):
+                lines.append(f"  ⚠ Ditemukan {drv_err_cnt} perangkat bermasalah" + (f" (+{len(devs) - drv_err_cnt} nonaktif/tidak tersambung, bukan kerusakan)" if len(devs) > drv_err_cnt else "") + ":")
+                for d in devs:
                     code = d.get("ConfigManagerErrorCode")
                     lines.append(f"     - {d.get('Name')} [Code {code}]")
                     lines.append(f"       Solusi: {PNP_ERROR_SOLUTIONS.get(code, 'Cek update driver resmi dari situs vendor.')}")
@@ -1082,62 +1484,110 @@ class LaptopAuditorApp:
             lines.append(f"  Gagal membaca driver: {err}")
 
         # 4. Kesehatan Windows (Aktivasi, System File Check, Pending Reboot)
-        ps_win = """
-        $lic = Get-CimInstance SoftwareLicensingProduct -ErrorAction SilentlyContinue |
-            Where-Object { $_.PartialProductKey -and $_.Name -like '*Windows*' } | Select-Object -First 1 Name, LicenseStatus
-        $pending = Test-Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\RebootPending'
-        $dismOut = (dism /online /cleanup-image /checkhealth 2>&1) -join "`n"
-        [PSCustomObject]@{
-            LicenseStatus = if ($lic) { $lic.LicenseStatus } else { -1 }
+        admin = is_admin()
+        # DISM /CheckHealth butuh Admin. Tanpa Admin hasilnya 'Error: 740' yang dulu salah dibaca sebagai "Windows korup".
+        dism_line = '(dism /online /cleanup-image /checkhealth 2>&1) -join "`n"' if admin else "'SKIP_NOT_ADMIN'"
+        ps_win = f"""
+        $lic = Get-CimInstance SoftwareLicensingProduct -Filter "ApplicationID='55c92734-d682-4d71-983e-d6ec3f16059f' AND PartialProductKey IS NOT NULL" -ErrorAction SilentlyContinue |
+            Select-Object -First 1 Name, LicenseStatus
+        $pending = (Test-Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\RebootPending') -or
+                   (Test-Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate\\Auto Update\\RebootRequired')
+        $dismOut = {dism_line}
+        [PSCustomObject]@{{
+            LicenseStatus = if ($lic) {{ $lic.LicenseStatus }} else {{ -1 }}
             PendingReboot = $pending
             DismCheck = $dismOut
-        }
+        }}
         """
-        winh, _ = run_ps_json(ps_win, timeout=25)
+        winh, _ = run_ps_json(ps_win, timeout=90)
         dism_txt = str((winh or {}).get("DismCheck") or "")
-        dism_corrupt = any(w in dism_txt.lower() for w in ("repairable", "corrupted", "error:"))
+        low = dism_txt.lower()
+        if not admin:
+            dism_state = "butuh_admin"
+        elif "no component store corruption" in low:
+            dism_state = "sehat"
+        elif "repairable" in low or "cannot be repaired" in low or "corrupt" in low:
+            dism_state = "korup"
+        elif not dism_txt:
+            dism_state = "gagal"
+        else:
+            dism_state = "tidak_diketahui"  # mis. Windows berbahasa lain -> teks tidak dikenali
+        dism_corrupt = dism_state == "korup"
         lic_code = (winh or {}).get("LicenseStatus", -1)
-        lic_map = {1: "Aktif / Terlisensi", 0: "Belum Aktivasi", 2: "Masa Tenggang", 5: "Notifikasi Aktivasi"}
+        lic_map = {
+            0: "Belum Aktivasi (Unlicensed)", 1: "Aktif / Terlisensi", 2: "Masa Tenggang (OOB Grace)",
+            3: "Masa Tenggang (Hardware berubah)", 4: "Non-Genuine Grace", 5: "Notifikasi Aktivasi (belum aktif)",
+            6: "Extended Grace", -1: "Tidak terbaca",
+        }
         lic_str = lic_map.get(lic_code, f"Status {lic_code}")
-        self.audit_data["windows_health"] = {"license": lic_str, "dism_corrupt": dism_corrupt, "pending_reboot": bool((winh or {}).get("PendingReboot"))}
+        self.audit_data["windows_health"] = {
+            "license": lic_str, "license_code": lic_code, "dism_corrupt": dism_corrupt, "dism_state": dism_state,
+            "pending_reboot": bool((winh or {}).get("PendingReboot")),
+        }
+        dism_label = {
+            "sehat": "✅ Sehat (No component store corruption)",
+            "korup": "⚠ TERDETEKSI KORUP (Klik Perbaiki Windows / SFC)",
+            "butuh_admin": "⏸ Tidak dicek (jalankan aplikasi sebagai Administrator)",
+            "gagal": "Gagal dicek (timeout)",
+            "tidak_diketahui": "Hasil DISM tidak dikenali: " + (dism_txt.strip().splitlines() or ["-"])[-1][:80],
+        }[dism_state]
 
         lines.append("\n[4. AUDIT KESEHATAN WINDOWS]")
         lines.append(f"  - Aktivasi Windows    : {lic_str}")
-        lines.append(f"  - Integritas Sistem   : {'⚠ TERDETEKSI KORUP (Klik Perbaiki Windows / SFC)' if dism_corrupt else '✅ Sehat (No component store corruption)'}")
+        lines.append(f"  - Integritas Sistem   : {dism_label}")
         lines.append(f"  - Pending Reboot      : {'Ya (Perlu restart untuk selesaikan update)' if (winh or {}).get('PendingReboot') else 'Tidak'}")
 
-        # 5. Event Log 14 Hari (BSOD, WHEA, RAM, Disk)
-        ps_evt = """
-        $since = (Get-Date).AddDays(-14)
-        [PSCustomObject]@{
-            KernelPower41 = @(Get-WinEvent -FilterHashtable @{LogName='System'; Id=41; StartTime=$since} -ErrorAction SilentlyContinue).Count
-            BSOD_BugCheck = @(Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-WER-SystemErrorReporting'; StartTime=$since} -ErrorAction SilentlyContinue).Count
-            WHEA_HardwareError = @(Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-WHEA-Logger'; Level=2; StartTime=$since} -ErrorAction SilentlyContinue).Count
-            Disk_Error = @(Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='disk'; Level=2; StartTime=$since} -ErrorAction SilentlyContinue).Count
-            App_Crash = @(Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000; StartTime=$since} -ErrorAction SilentlyContinue).Count
-        }
-        """
-        evt, _ = run_ps_json(ps_evt, timeout=25)
+        # 5. Event Log 14 Hari: DETAIL per sumber (bukan cuma jumlah) supaya bisa dijelaskan & diberi solusi
+        evt, _ = run_ps_json(PS_EVENT_SCRIPT, timeout=120)
         self.audit_data["events"] = evt or {}
-        lines.append("\n[5. AUDIT LOG KERUSAKAN (14 HARI TERAKHIR)]")
+        lines.append("\n[5. AUDIT EVENT LOG (14 HARI TERAKHIR)]")
         hw_warn = 0
         if evt:
-            kp, bsod, whea, d_err, app_c = evt.get("KernelPower41", 0), evt.get("BSOD_BugCheck", 0), evt.get("WHEA_HardwareError", 0), evt.get("Disk_Error", 0), evt.get("App_Crash", 0)
+            kp, bsod, whea, d_err = (int(evt.get(k) or 0) for k in ("KernelPower41", "BSOD_BugCheck", "WHEA_HardwareError", "Disk_Error"))
+            app_c, app_h = int(evt.get("App_Crash") or 0), int(evt.get("App_Hang") or 0)
             hw_warn = whea + d_err + bsod
+            total = int(evt.get("Total") or 0)
+            tally = {}
+            for g in ensure_list(evt.get("Groups")):
+                cat = lookup_event(g.get("Provider"), g.get("Id"), g.get("Level"))[0]
+                tally[cat] = tally.get(cat, 0) + int(g.get("Count") or 0)
+            capped = " (dibatasi 5000 terbaru)" if total >= 5000 else ""
             lines += [
+                f"  Total event Critical/Error/Warning di log System: {total}{capped} ≈ {total / 14:.0f} per hari",
+                f"  (Critical {evt.get('Critical', 0)} | Error {evt.get('Errors', 0)} | Warning {evt.get('Warnings', 0)})",
+                "  Komposisi: " + " | ".join(f"{CAT_LABEL[c]}: {tally.get(c, 0)}" for c in ("hardware", "driver", "windows", "noise", "lainnya")),
+                "",
                 f"  - Kernel-Power 41 (Mati mendadak) : {kp} kali",
                 f"  - Blue Screen (BSOD / BugCheck)   : {bsod} kali",
-                f"  - WHEA Hardware/RAM Error         : {whea} kali",
+                f"  - WHEA Hardware/RAM Error (fatal) : {whea} kali  (terkoreksi: {evt.get('WHEA_Corrected', 0)})",
                 f"  - Disk I/O Error                  : {d_err} kali",
-                f"  - Aplikasi Force Close (ID 1000)  : {app_c} kali",
+                f"  - Aplikasi Force Close / Hang     : {app_c} / {app_h} kali",
+                "",
+                "  Rincian sumber event (urut terbanyak):",
             ]
-        self._set_card("drv", f"Driver Err: {drv_err_cnt}\nWin: {'Bermasalah' if dism_corrupt else 'Sehat'} | Log: {hw_warn}", "#DC2626" if (drv_err_cnt > 0 or hw_warn > 0 or dism_corrupt) else "#16A34A")
+            groups = ensure_list(evt.get("Groups"))
+            shown = 0
+            for g in groups:
+                cat, sev, title, _sols = lookup_event(g.get("Provider"), g.get("Id"), g.get("Level"))
+                # Tampilkan 15 teratas + SEMUA yang terkait hardware walau jumlahnya sedikit
+                if shown >= 15 and cat != "hardware" and sev > SEV_TINDAKAN:
+                    continue
+                shown += 1
+                lines.append(f"   {SEV_LABEL[sev]:<17} {int(g.get('Count') or 0):>5}x  {g.get('Provider')} (ID {g.get('Id')}) — {title}")
+                if g.get("Msg"):
+                    lines.append(f"{'':27}Contoh: {g.get('Msg')}")
+            if not groups:
+                lines.append("   ✅ Tidak ada event Critical/Error/Warning.")
+            lines.append("  ➜ Penjelasan & solusi tiap event: lihat Tab 5 'Diagnosis & Solusi'.")
+        else:
+            lines.append("  Gagal membaca Event Log.")
+        self._set_card("drv", f"Driver Err: {drv_err_cnt}\nWin: {'Bermasalah' if dism_corrupt else 'Sehat'} | Log HW: {hw_warn}", "#DC2626" if (drv_err_cnt > 0 or hw_warn > 0 or dism_corrupt) else "#16A34A")
         self._write_text(self.txt_audit, "\n".join(lines))
         self._set_status("Audit lengkap selesai.", busy=False)
 
     # ---------------- SCAN 3: ARSITEKTUR & REKOMENDASI OS ----------------
     def scan_architecture_and_os(self):
-        threading.Thread(target=self._do_scan_architecture_and_os, daemon=True).start()
+        self._run_task(self._scan_one, self._do_scan_architecture_and_os)
 
     def _do_scan_architecture_and_os(self):
         self._set_status("Menganalisis arsitektur, UEFI, TPM & rekomendasi Windows...", busy=True)
@@ -1150,19 +1600,31 @@ class LaptopAuditorApp:
         ps_arch = """
         $cs = Get-CimInstance Win32_ComputerSystem
         $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
-        $disks = Get-PhysicalDisk | Select-Object MediaType
-        $tpm = Get-Tpm -ErrorAction SilentlyContinue
-        $sb = $null
-        try { $sb = Confirm-SecureBootUEFI -ErrorAction Stop } catch { $sb = "Unsupported/Legacy" }
-        $fw = if ($env:firmware_type) { $env:firmware_type } else { if ($sb -eq "Unsupported/Legacy") { "Legacy BIOS" } else { "UEFI" } }
+        $disks = Get-PhysicalDisk | Select-Object MediaType, BusType
+        $ram = Get-CimInstance Win32_PhysicalMemory
+        # Secure Boot dari registry (bisa dibaca tanpa Admin; Confirm-SecureBootUEFI butuh Admin)
+        $sbReg = (Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State' -ErrorAction SilentlyContinue).UEFISecureBootEnabled
+        $sb = if ($sbReg -eq 1) { "Aktif" } elseif ($sbReg -eq 0) { "Nonaktif" } else { "Tidak didukung / Legacy" }
+        # TPM: Get-Tpm butuh Admin -> fallback nama perangkat di Device Manager (Security devices)
+        $tpmPresent = $false; $tpmVer = ""
+        try { $t = Get-Tpm -ErrorAction Stop; $tpmPresent = [bool]$t.TpmPresent } catch {}
+        try { $w = Get-CimInstance -Namespace root/cimv2/Security/MicrosoftTpm -ClassName Win32_Tpm -ErrorAction Stop; if ($w) { $tpmPresent = $true; $tpmVer = "$($w.SpecVersion)".Split(',')[0].Trim() } } catch {}
+        $pnpTpm = Get-PnpDevice -Class SecurityDevices -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -match 'Trusted Platform Module' } | Select-Object -First 1
+        if ($pnpTpm) { $tpmPresent = $true; if (-not $tpmVer -and $pnpTpm.FriendlyName -match '(\\d\\.\\d)') { $tpmVer = $Matches[1] } }
         [PSCustomObject]@{
             SystemType = $cs.SystemType; CPU_Name = $cpu.Name; CPU_ArchCode = $cpu.Architecture
-            RAM_GB = [math]::Round($cs.TotalPhysicalMemory / 1GB, 2); Firmware = $fw
-            SecureBoot = "$sb"; TPM_Present = if ($tpm) { $tpm.TpmPresent } else { $false }
-            HasSSD = (@($disks | Where-Object { $_.MediaType -eq 'SSD' }).Count -gt 0)
+            RAM_GB = [math]::Round($cs.TotalPhysicalMemory / 1GB, 2)
+            InstalledRAM_GB = [math]::Round((($ram | Measure-Object -Property Capacity -Sum).Sum) / 1GB, 2)
+            Firmware = "$env:firmware_type"
+            SecureBoot = $sb; TPM_Present = $tpmPresent; TPM_Version = $tpmVer
+            HasSSD = (@($disks | Where-Object { $_.MediaType -eq 'SSD' -or $_.BusType -eq 'NVMe' }).Count -gt 0)
         }
         """
-        arch, err = run_ps_json(ps_arch, timeout=25)
+        arch, err = run_ps_json(ps_arch, timeout=40)
+        if arch:
+            fw = get_firmware_type()  # API Windows, akurat tanpa Admin
+            if fw != "Unknown" or not arch.get("Firmware"):
+                arch["Firmware"] = fw
         if not arch:
             self._write_text(self.txt_os, f"Gagal membaca arsitektur: {err}")
             self._set_status("Gagal analisis arsitektur.", busy=False)
@@ -1171,28 +1633,34 @@ class LaptopAuditorApp:
         self.audit_data["architecture"] = arch
         arch_map = {0: "x86 (32-bit)", 5: "ARM", 9: "x64 (64-bit)", 12: "ARM64 (64-bit)"}
         arch_label = arch_map.get(arch.get("CPU_ArchCode"), f"Code {arch.get('CPU_ArchCode')}")
-        ram_gb = float(arch.get("RAM_GB") or 0)
-        has_ssd, tpm_ok = bool(arch.get("HasSSD")), bool(arch.get("TPM_Present"))
+        ram_gb = to_float(arch.get("InstalledRAM_GB"), 0) or to_float(arch.get("RAM_GB"), 0)
+        has_ssd = bool(arch.get("HasSSD"))
+        tpm_ver = str(arch.get("TPM_Version") or "")
+        # TPM 1.2 tidak memenuhi syarat Windows 11; versi kosong = tidak diketahui (anggap 2.0 jika terdeteksi)
+        tpm_ok = bool(arch.get("TPM_Present")) and not tpm_ver.startswith("1.")
         uefi_ok = "uefi" in str(arch.get("Firmware", "")).lower()
 
         lines += [
             "\n[DATA ARSITEKTUR & KEAMANAN]",
             f"  Arsitektur CPU : {arch_label} ({arch.get('SystemType')})",
             f"  Prosesor       : {arch.get('CPU_Name')}",
-            f"  RAM Terpasang  : {ram_gb} GB",
+            f"  RAM Terpasang  : {ram_gb:g} GB",
             f"  Storage SSD    : {'Ya (SSD)' if has_ssd else 'Tidak / HDD'}",
             f"  Mode Firmware  : {arch.get('Firmware')}",
             f"  Secure Boot    : {arch.get('SecureBoot')}",
-            f"  TPM 2.0        : {'Aktif' if tpm_ok else 'Tidak terdeteksi / Nonaktif di BIOS'}",
+            f"  TPM            : {('Aktif (versi ' + (tpm_ver or '2.0?') + ')') if arch.get('TPM_Present') else 'Tidak terdeteksi / Nonaktif di BIOS'}",
         ]
 
         if "ARM64" in arch_label:
             rec_os, rufus, notes = "Windows 11 ARM64", "GPT / UEFI (ARM64 ISO)", ["Wajib menggunakan ISO Windows ARM64 resmi Microsoft."]
         elif ram_gb < 3.5 or ("32-bit" in arch_label and "64" not in arch_label):
             rec_os, rufus, notes = "Windows 10 32-bit / Linux Ringan", "MBR / Legacy atau GPT", ["RAM < 4 GB tidak ideal untuk Windows 11. Upgrade RAM ke minimal 8 GB terlebih dahulu."]
-        elif tpm_ok and uefi_ok and ram_gb >= 8 and has_ssd:
-            rec_os, rufus, notes = "Windows 11 (24H2) Home/Pro 64-bit", "GPT / UEFI (Non-CSM) di Rufus", ["Hardware memenuhi syarat modern (UEFI, TPM 2.0, RAM >= 8 GB, SSD)."]
-        elif ram_gb >= 8 and has_ssd and not tpm_ok:
+        elif tpm_ok and uefi_ok and ram_gb >= 7.5 and has_ssd:
+            rec_os, rufus, notes = "Windows 11 Home/Pro 64-bit (versi terbaru)", "GPT / UEFI (Non-CSM) di Rufus", [
+                "Hardware memenuhi syarat modern (UEFI, TPM 2.0, RAM >= 8 GB, SSD).",
+                "Tetap cocokkan CPU dengan daftar CPU resmi Windows 11 (tombol 🌐 Cari Info).",
+            ]
+        elif ram_gb >= 7.5 and has_ssd and not tpm_ok:
             rec_os, rufus, notes = "Windows 10 Pro/LTSC 64-bit (atau Win 11 Bypass TPM)", "GPT (UEFI) / MBR (Legacy)", ["Cek fitur TPM (Intel PTT / AMD fTPM) di BIOS. Jika tetap tidak ada, Windows 10 LTSC 64-bit paling stabil."]
         else:
             rec_os, rufus, notes = "Windows 10 Home / IoT LTSC 64-bit", ("GPT / UEFI" if uefi_ok else "MBR / Legacy"), ["Disarankan upgrade ke SSD dan/atau RAM 8 GB agar performa Windows lancar."]
@@ -1202,15 +1670,384 @@ class LaptopAuditorApp:
         self._write_text(self.txt_os, "\n".join(lines))
         self._set_status("Analisis arsitektur selesai.", busy=False)
 
+    # ---------------- DIAGNOSIS & SOLUSI ----------------
+    @staticmethod
+    def _finding(sev, area, title, detail=None, solutions=None):
+        return {"sev": sev, "area": area, "title": title, "detail": detail or [], "solutions": solutions or []}
+
+    def _diag_battery(self) -> list:
+        out = []
+        bat = self.audit_data.get("battery") or {}
+        specs = self.audit_data.get("specs") or {}
+        if not bat:
+            return out
+        is_desktop = bool(specs.get("IsDesktop"))
+        if not bat.get("present"):
+            if specs and not is_desktop:
+                out.append(self._finding(SEV_TINDAKAN, "Baterai", "Baterai TIDAK terdeteksi di laptop", [
+                    "Windows tidak menemukan baterai sama sekali."], [
+                    "Cek di BIOS apakah baterai terbaca. Jika di BIOS juga tidak ada -> baterai mati total / konektor lepas.",
+                    "Colok charger 30-60 menit (baterai yang 'deep discharge' kadang hidup lagi).",
+                    "Power drain: matikan laptop, cabut charger, tahan tombol power 30 detik, lalu nyalakan lagi.",
+                    "Jika tetap tidak terbaca: ganti baterai (atau IC charging bermasalah -> bawa ke servis).",
+                    "Unit second: tanpa baterai = laptop langsung mati saat charger lepas/listrik padam. Jadikan bahan nego.",
+                ]))
+            return out
+
+        h = bat.get("health_pct")
+        part = bat.get("part_name") or "-"
+        cyc = bat.get("cycle_count")
+        info = [
+            f"Part/Nama baterai: {part} | Vendor: {bat.get('vendor') or '-'}",
+            f"Kapasitas pabrik {bat.get('design_mwh') or '-'} mWh -> kapasitas penuh sekarang {bat.get('full_mwh') or '-'} mWh",
+        ]
+        if cyc:
+            info.append(f"Cycle count: {cyc} siklus")
+        replace_tips = [
+            f"Beli baterai sesuai PART NUMBER '{part}' (tertera juga di label fisik baterai) atau sesuai seri laptop.",
+            "Pilih original/OEM; baterai KW sering cepat drop & tidak terbaca benar oleh BIOS.",
+            "Tombol 🌐 Cari Info > 'Cari Baterai Pengganti' untuk mencari part yang cocok.",
+            "Setelah ganti: charge penuh 100% lalu pakai sampai ~10% sekali untuk kalibrasi.",
+        ]
+        care_tips = [
+            "Aktifkan mode batas isi 80% di aplikasi vendor: Lenovo Vantage (Conservation Mode), MyASUS (Battery Health Charging), "
+            "Dell Power Manager/Optimizer, HP Battery Health Manager (BIOS), Acer Care Center, MSI Center.",
+            "Hindari pemakaian berat sambil di atas kasur/bantal (panas mempercepat aus baterai).",
+            "Jangan sering membiarkan baterai 0% dalam waktu lama.",
+        ]
+        swell = "Cek fisik: touchpad terangkat / casing bawah renggang = baterai MENGGELEMBUNG -> BAHAYA, hentikan pemakaian & ganti segera."
+
+        if not isinstance(h, (int, float)):
+            out.append(self._finding(SEV_INFO, "Baterai", "Kesehatan baterai tidak terbaca", info + [
+                "WMI baterai butuh hak Admin dan sebagian vendor mengunci datanya."], [
+                "Jalankan aplikasi sebagai Administrator lalu scan ulang.",
+                "Klik 'Buka Battery Report Lengkap' (Tab 5) untuk melihat Design vs Full Charge Capacity.",
+                "Cek di BIOS / aplikasi vendor (Lenovo Vantage, MyASUS, HP Support Assistant, Dell SupportAssist).",
+            ]))
+        elif h > 105:
+            out.append(self._finding(SEV_PERHATIAN, "Baterai", f"Data kesehatan baterai tidak wajar ({h}%)", info + [
+                "Kapasitas penuh lebih besar dari kapasitas pabrik: biasanya baterai KW/aftermarket atau data EC salah."], [
+                "Cek label & part number fisik baterai (original atau bukan).",
+                "Kalibrasi: charge 100%, pakai sampai mati sendiri, charge lagi 100% tanpa dipakai.",
+                "Uji nyata: pakai browsing/video, catat berapa jam sampai 20%.",
+            ]))
+        elif h >= 80:
+            out.append(self._finding(SEV_OK, "Baterai", f"Baterai sehat ({h}%)", info, care_tips[:1]))
+        elif h >= 60:
+            out.append(self._finding(SEV_PERHATIAN, "Baterai", f"Baterai mulai menurun ({h}% dari kapasitas pabrik)", info + [
+                f"Daya tahan kira-kira tinggal {h:.0f}% dibanding saat baru. Belum wajib ganti."], care_tips + [
+                "Jika % baterai suka lompat (mis. 30% -> 5%): lakukan kalibrasi (charge 100% -> pakai sampai mati -> charge 100%).",
+                "Anggarkan ganti baterai dalam 6-12 bulan ke depan.",
+                "Unit second: jadikan bahan nego harga (setara sebagian harga baterai baru).",
+            ]))
+        elif h >= 40:
+            out.append(self._finding(SEV_TINDAKAN, "Baterai", f"Baterai LEMAH ({h}%) — disarankan ganti", info + [
+                f"Daya tahan tinggal ~{h:.0f}% dari baru; rawan mati mendadak saat beban berat / persen rendah."],
+                replace_tips + [swell, "Sementara belum ganti: pakai sambil dicolok charger & aktifkan batas isi 80%."]))
+        else:
+            out.append(self._finding(SEV_KRITIS, "Baterai", f"Baterai AUS/DROP parah ({h}%) — WAJIB GANTI", info + [
+                "Laptop bisa mati tiba-tiba walau indikator masih menunjukkan sisa persen."],
+                [swell] + replace_tips + ["Unit second: potong harga sebesar harga baterai baru + ongkos pasang."]))
+
+        if cyc and cyc >= 800:
+            out.append(self._finding(SEV_PERHATIAN, "Baterai", f"Cycle count tinggi ({cyc} siklus)", [
+                "Umumnya baterai laptop dirancang ~300-1000 siklus sebelum kapasitas turun signifikan."], [
+                "Pantau kesehatan baterai; siapkan dana ganti baterai."]))
+
+        st, pct = bat.get("battery_status"), to_float(bat.get("charge_pct"))
+        if st == 2 and pct is not None and pct < 90:
+            out.append(self._finding(SEV_PERHATIAN, "Baterai", f"Charger tercolok tapi baterai TIDAK mengisi (tertahan di {pct:.0f}%)", [
+                "Windows melaporkan: terhubung AC, tidak sedang mengisi."], [
+                "Normal jika mode batas isi aktif (Conservation/Battery Care biasanya berhenti di 55-80%).",
+                "Jika tidak memakai mode itu: coba charger original dengan watt sesuai (charger kurang watt / KW sering tidak mengisi).",
+                "Cek port DC/USB-C & kabel charger; coba power drain (tahan tombol power 30 detik tanpa charger).",
+                "Device Manager > Batteries > uninstall 'Microsoft ACPI-Compliant Control Method Battery' lalu restart.",
+                "Jika tetap: baterai rusak atau IC charging motherboard bermasalah -> servis.",
+            ]))
+        return out
+
+    def _diag_events(self) -> list:
+        out = []
+        evt = self.audit_data.get("events") or {}
+        if not evt:
+            return out
+        specs = self.audit_data.get("specs") or {}
+        bat = self.audit_data.get("battery") or {}
+        groups = ensure_list(evt.get("Groups"))
+        total = int(evt.get("Total") or 0)
+
+        # --- Ringkasan "event log terlalu banyak" ---
+        tally, top_noise = {}, None
+        for g in groups:
+            cat, sev, title, _ = lookup_event(g.get("Provider"), g.get("Id"), g.get("Level"))
+            tally[cat] = tally.get(cat, 0) + int(g.get("Count") or 0)
+        if groups:
+            top = groups[0]
+            top_cat, top_sev, top_title, _ = lookup_event(top.get("Provider"), top.get("Id"), top.get("Level"))
+            top_noise = f"{top.get('Provider')} (ID {top.get('Id')}) {top.get('Count')}x = {int(top.get('Count') or 0) * 100 // max(total, 1)}% dari semua event — {top_title}"
+        hw_cnt = tally.get("hardware", 0)
+        if total >= 300:
+            sev = SEV_TINDAKAN if hw_cnt >= 20 else SEV_PERHATIAN
+            out.append(self._finding(sev, "Event Log", f"Event log TERLALU BANYAK: {total} event error/warning dalam 14 hari (≈{total / 14:.0f}/hari)", [
+                "Komposisi: " + " | ".join(f"{CAT_LABEL[c]} {tally.get(c, 0)}" for c in ("hardware", "driver", "windows", "noise", "lainnya")),
+                f"Penyumbang terbesar: {top_noise}" if top_noise else "",
+                "Banyaknya event BELUM TENTU berarti rusak — yang penting kategori Hardware. Rincian tiap sumber ada di bawah.",
+            ], [
+                "Perbaiki penyumbang terbesar dulu (lihat solusi pada item event di bawah) — jumlah event akan turun drastis.",
+                "JANGAN 'Clear Log' untuk 'memperbaiki': tidak menyelesaikan apa pun & menghilangkan jejak diagnosis.",
+                "Setelah perbaikan, pantau lagi lewat tombol 'Reliability Monitor' (Tab 2) selama beberapa hari.",
+            ]))
+        elif total > 0:
+            out.append(self._finding(SEV_INFO, "Event Log", f"Jumlah event wajar: {total} dalam 14 hari", [
+                "Komposisi: " + " | ".join(f"{CAT_LABEL[c]} {tally.get(c, 0)}" for c in ("hardware", "driver", "windows", "noise", "lainnya"))]))
+
+        # --- Item per sumber event (kecuali yang dianalisis khusus di bawah) ---
+        special = {("microsoft-windows-kernel-power", 41), ("microsoft-windows-wer-systemerrorreporting", 1001), ("bugcheck", 1001)}
+        noise_list = []
+        for g in groups:
+            prov, eid, cnt = g.get("Provider"), g.get("Id"), int(g.get("Count") or 0)
+            if ((prov or "").lower(), eid) in special:
+                continue
+            cat, sev, title, sols = lookup_event(prov, eid, g.get("Level"))
+            if cat == "noise":
+                noise_list.append(f"{prov} (ID {eid}) {cnt}x — {title}")
+                continue
+            if cat == "lainnya" and cnt < 5 and sev >= SEV_PERHATIAN:
+                sev = SEV_INFO  # event tak dikenal & jarang -> jangan bikin panik
+            if cat == "lainnya" and sev == SEV_INFO and cnt < 5:
+                noise_list.append(f"{prov} (ID {eid}) {cnt}x — belum dikenali (jarang muncul)")
+                continue
+            # Event hardware yang sering -> naikkan tingkat
+            if cat == "hardware" and cnt >= 10 and sev > SEV_TINDAKAN:
+                sev = SEV_TINDAKAN
+            out.append(self._finding(sev, f"Event Log · {CAT_LABEL[cat]}", f"{title}  [{prov} ID {eid}, {cnt}x]", [
+                f"Terakhir: {g.get('Last') or '-'}", f"Pesan: {g.get('Msg') or '-'}"], sols))
+        if noise_list:
+            out.append(self._finding(SEV_INFO, "Event Log · Noise", f"{len(noise_list)} sumber event yang AMAN diabaikan", noise_list[:12], [
+                "Tidak perlu tindakan. Event ini muncul di hampir semua PC Windows normal."]))
+
+        # --- Analisis Mati Mendadak (Kernel-Power 41) ---
+        codes = [int(c) for c in ensure_list(evt.get("KP41_Codes")) if isinstance(c, (int, float))]
+        if codes:
+            zero = sum(1 for c in codes if c == 0)
+            bsod_codes = sorted({c for c in codes if c != 0})
+            detail = [f"Total {len(codes)}x mati/restart tidak normal dalam 14 hari."]
+            sols = []
+            if zero:
+                detail.append(f"{zero}x TANPA Blue Screen (BugcheckCode 0) = daya putus mendadak / hang lalu tombol power ditahan.")
+                h = bat.get("health_pct")
+                if not specs.get("IsDesktop") and isinstance(h, (int, float)) and h < 60:
+                    detail.append(f"⚠ Baterai hanya {h}% -> SANGAT MUNGKIN mati mendadak karena baterai drop.")
+                    sols.append("Ganti baterai (lihat item Baterai). Sementara pakai sambil dicolok charger.")
+                sols += [
+                    "Jika saat itu Anda menahan tombol power karena hang/freeze: cari penyebab hang (driver/disk).",
+                    "Laptop: cek charger & port DC; mati saat baterai masih 20-30% = baterai drop.",
+                    "PC Desktop: cek PSU (watt cukup, tidak drop), kabel power, stopkontak/UPS.",
+                    "Mati saat main game/beban berat: overheat — " + _SOL_HEAT,
+                    "Matikan Fast Startup bila mati terjadi saat shutdown/restart.",
+                ]
+            if bsod_codes:
+                names = ", ".join(f"0x{c:X} {bugcheck_info(c)[0]}" for c in bsod_codes[:5])
+                detail.append(f"Restart karena Blue Screen dengan kode: {names}")
+                sols.append("Lihat item 'Blue Screen' untuk solusi per kode.")
+            sev = SEV_KRITIS if len(codes) >= 5 else (SEV_TINDAKAN if len(codes) >= 2 else SEV_PERHATIAN)
+            out.append(self._finding(sev, "Stabilitas", f"Mati mendadak / restart tidak normal ({len(codes)}x)", detail, sols))
+
+        # --- Analisis Blue Screen per kode BugCheck ---
+        bug_codes = {}
+        for item in ensure_list(evt.get("BugChecks")):
+            ts, _, raw = str(item).partition("|")
+            code = parse_bugcheck(raw)
+            if code is not None:
+                bug_codes.setdefault(code, []).append(ts)
+        for c in codes:
+            if c:
+                bug_codes.setdefault(c, [])
+        for code, times in bug_codes.items():
+            name, cause, sols = bugcheck_info(code)
+            n = max(len(times), 1)
+            out.append(self._finding(SEV_KRITIS if code == 0x124 or n >= 3 else SEV_TINDAKAN, "Blue Screen",
+                                     f"BSOD 0x{code:X} {name} ({n}x)", [
+                f"Kemungkinan penyebab: {cause}",
+                ("Waktu: " + ", ".join(times[:4])) if times else "Tercatat lewat Kernel-Power 41.",
+                "File minidump untuk analisis lanjut: C:\\Windows\\Minidump (buka dengan BlueScreenView/WinDbg).",
+            ], sols))
+
+        # --- Aplikasi sering crash ---
+        apps = ensure_list(evt.get("AppTop"))
+        if apps:
+            rows, sys_mods = [], 0
+            for a in apps:
+                parts = str(a.get("Key") or "").split("|")
+                eid, app, mod = (parts + ["", "", ""])[:3]
+                kind = "crash" if eid == "1000" else "hang"
+                rows.append(f"{app} — {a.get('Count')}x {kind}" + (f" (modul: {mod})" if mod else ""))
+                if mod.lower() in ("ntdll.dll", "kernelbase.dll", "ucrtbase.dll"):
+                    sys_mods += 1
+            crash_total = int(evt.get("App_Crash") or 0) + int(evt.get("App_Hang") or 0)
+            sols = ["Update aplikasi tersebut ke versi terbaru, atau uninstall lalu install ulang.",
+                    "Jika aplikasi bajakan/crack: ganti versi resmi (sering jadi sumber crash & malware)."]
+            if sys_mods >= 3:
+                sols += ["Banyak aplikasi BERBEDA crash di modul sistem -> curigai RAM/file sistem: " + _SOL_RAM, _SOL_SFC]
+            out.append(self._finding(SEV_PERHATIAN if crash_total >= 10 else SEV_INFO, "Aplikasi",
+                                     f"Aplikasi crash/hang {crash_total}x dalam 14 hari", rows, sols))
+
+        # --- Log pernah dihapus / masih baru (penting untuk beli second) ---
+        cleared = int(evt.get("Cleared") or 0)
+        oldest_days = to_float(evt.get("OldestDays"))
+        if cleared:
+            out.append(self._finding(SEV_PERHATIAN, "Event Log", f"Event Log System pernah DIHAPUS ({cleared}x dalam 14 hari)", [
+                f"Event tertua yang tersisa: {evt.get('Oldest') or '-'}"], [
+                "Riwayat error lama tidak bisa dinilai. Unit second: tanyakan alasannya ke penjual (bisa untuk menutupi BSOD/mati mendadak).",
+                "Lakukan Stress CPU + pakai normal beberapa jam, lalu scan ulang.",
+            ]))
+        elif oldest_days is not None and oldest_days < 3:
+            out.append(self._finding(SEV_INFO, "Event Log", f"Riwayat log masih sangat baru ({oldest_days:g} hari)", [
+                f"Event tertua: {evt.get('Oldest')} — kemungkinan baru instal ulang Windows."], [
+                "Riwayat kerusakan lama tidak bisa dinilai. Lakukan Stress CPU & tes fisik lebih teliti."]))
+        return out
+
+    def _diag_hardware(self) -> list:
+        out = []
+        disks = self.audit_data.get("storage") or []
+        vols = self.audit_data.get("volumes") or []
+        for d in disks:
+            name, hs = d.get("FriendlyName"), d.get("HealthStatus")
+            wear = to_float(d.get("WearPct"))
+            if hs not in ("Healthy", "Unknown", "", None):
+                out.append(self._finding(SEV_KRITIS, "Storage", f"Disk '{name}' status {hs}", [
+                    "Windows/SMART melaporkan disk tidak sehat."], [
+                    "BACKUP data penting SEKARANG.", "Cek detail dengan CrystalDiskInfo (Reallocated/Pending Sector).",
+                    "Ganti SSD/HDD; unit second: hindari atau potong harga sebesar SSD baru."]))
+            if wear is not None and wear >= 70:
+                out.append(self._finding(SEV_KRITIS if wear >= 90 else SEV_TINDAKAN, "Storage", f"SSD '{name}' sudah aus {wear:.0f}%", [
+                    "Sisa umur tulis SSD makin sedikit."], ["Backup rutin & siapkan SSD pengganti."]))
+            if d.get("MediaType") == "HDD":
+                out.append(self._finding(SEV_PERHATIAN, "Storage", f"Disk '{name}' masih HDD", [
+                    "HDD membuat Windows 10/11 lambat (boot & buka aplikasi)."], [
+                    "Upgrade ke SSD (SATA 2.5\" atau NVMe bila ada slot M.2) lalu clone/instal ulang Windows."]))
+        for v in vols:
+            upct, free = to_float(v.get("UsedPct"), 0), to_float(v.get("FreeGB"), 999)
+            if upct >= 90 or free < 15:
+                is_c = str(v.get("Drive", "")).upper().startswith("C:")
+                out.append(self._finding(SEV_TINDAKAN if is_c else SEV_PERHATIAN, "Storage",
+                                         f"Drive {v.get('Drive')} hampir penuh ({upct}% terpakai, sisa {free} GB)", [
+                    "Windows butuh ruang kosong untuk update, pagefile & cache; disk penuh = lambat & update gagal."], [
+                    "Jalankan 'Disk Cleanup' (cleanmgr) > Clean up system files; aktifkan Storage Sense.",
+                    "Hapus isi folder Downloads/%TEMP%; uninstall aplikasi & game yang tidak dipakai.",
+                    "Pindahkan foto/video ke drive lain / cloud / HDD eksternal.",
+                    "Admin: 'Dism /Online /Cleanup-Image /StartComponentCleanup'; 'powercfg /h off' jika tidak pakai hibernate.",
+                ]))
+
+        therm = self.audit_data.get("thermals") or {}
+        cpu_t, ssd_t = therm.get("max_cpu_c"), therm.get("max_ssd_c")
+        if cpu_t is not None and cpu_t >= 70:
+            out.append(self._finding(SEV_KRITIS if cpu_t >= 85 else SEV_PERHATIAN, "Suhu",
+                                     f"Suhu CPU/Thermal Zone {cpu_t}°C ({'OVERHEAT' if cpu_t >= 85 else 'hangat'})", [
+                "Diukur saat idle/ringan. Overheat membuat laptop lemot (throttle), mati sendiri, & merusak komponen."], [
+                "Bersihkan debu kipas & sirip heatsink; pastikan kipas berputar & berbunyi halus.",
+                "Ganti thermal paste (repaste) bila > 2 tahun atau suhu idle > 60°C.",
+                "Gunakan di permukaan keras/cooling pad; jangan di kasur/bantal.",
+                "Cek Task Manager: proses yang memakan CPU tinggi terus (bisa malware/miner).",
+            ]))
+        if ssd_t is not None and ssd_t >= 70:
+            out.append(self._finding(SEV_TINDAKAN, "Suhu", f"Suhu SSD {ssd_t}°C (terlalu panas)", [], [
+                "Pasang heatsink/thermal pad SSD NVMe; perbaiki aliran udara; update firmware SSD."]))
+
+        specs = self.audit_data.get("specs") or {}
+        if specs:
+            usable = to_float(specs.get("TotalRAM_GB"), 0)
+            inst = to_float(specs.get("InstalledRAM_GB"), 0) or usable
+            free = to_float(specs.get("FreeRAM_GB"), 0)
+            used_pct = round((usable - free) / usable * 100, 1) if usable > 0 else 0
+            sticks = ensure_list(specs.get("RAM_Sticks"))
+            slots = max(int(specs.get("TotalSlots") or 0), len(sticks))
+            upgrade = (f"Ada {slots - len(sticks)} slot RAM kosong -> tambah 1 keping (samakan tipe DDR & kecepatan)."
+                       if slots > len(sticks) else "Slot penuh/onboard -> tukar keping lebih besar (jika bukan RAM solder).")
+            if inst and inst < 7.5:
+                out.append(self._finding(SEV_TINDAKAN if inst < 3.5 else SEV_PERHATIAN, "RAM", f"RAM terpasang hanya {inst:g} GB", [
+                    "Windows 10/11 + browser modern idealnya minimal 8 GB."], [upgrade, "Kurangi aplikasi startup (Task Manager > Startup apps)."]))
+            if used_pct >= 88:
+                out.append(self._finding(SEV_PERHATIAN, "RAM", f"RAM sedang hampir penuh ({used_pct}% terpakai)", [
+                    "Saat RAM penuh Windows memakai disk (pagefile) -> terasa lemot/nge-lag."], [
+                    "Task Manager > Memory: tutup aplikasi/tab browser yang paling boros.",
+                    "Matikan aplikasi startup yang tidak perlu.", upgrade]))
+
+        drv = self.audit_data.get("drivers") or {}
+        for d in ensure_list(drv.get("Devices")):
+            code = d.get("ConfigManagerErrorCode")
+            if code in PNP_NON_FAULT_CODES:
+                continue
+            sev = SEV_KRITIS if code == 43 else SEV_TINDAKAN
+            out.append(self._finding(sev, "Driver", f"{d.get('Name') or 'Perangkat tanpa nama'} — Error Code {code}", [
+                f"Kelas: {d.get('PNPClass') or '-'} | Status: {d.get('Status') or '-'}"], [
+                PNP_ERROR_SOLUTIONS.get(code, "Cek update driver resmi dari situs vendor."),
+                "Device Manager > klik kanan perangkat > Uninstall device > Action > Scan for hardware changes.",
+                "Unduh driver dari situs resmi vendor laptop (tombol 🌐 Cari Info > Halaman Driver Resmi)."]
+                + (["Code 43 berulang setelah driver diganti = indikasi kerusakan hardware (GPU/USB/port)."] if code == 43 else [])))
+
+        winh = self.audit_data.get("windows_health") or {}
+        if winh:
+            if winh.get("dism_state") == "korup":
+                out.append(self._finding(SEV_TINDAKAN, "Windows", "File sistem Windows (component store) KORUP", [], [
+                    "Klik tombol '🩺 Perbaiki Windows' (Tab 2) — menjalankan DISM RestoreHealth + SFC.",
+                    "Jika gagal: Settings > System > Recovery > 'Fix problems using Windows Update' / instal ulang."]))
+            elif winh.get("dism_state") == "butuh_admin":
+                out.append(self._finding(SEV_INFO, "Windows", "Integritas file Windows belum dicek", [
+                    "DISM butuh hak Administrator."], ["Tutup aplikasi, klik kanan > Run as Administrator, lalu scan ulang."]))
+            lic = winh.get("license_code", -1)
+            if lic not in (1, -1):
+                out.append(self._finding(SEV_PERHATIAN, "Windows", f"Windows belum aktif: {winh.get('license')}", [], [
+                    "Settings > System > Activation. Laptop OEM bawaan biasanya aktif otomatis via kunci di BIOS saat online.",
+                    "Unit second: tanyakan lisensi ke penjual; hindari aktivator ilegal (KMS crack) karena sering membawa malware."]))
+            if winh.get("pending_reboot"):
+                out.append(self._finding(SEV_INFO, "Windows", "Ada update yang menunggu restart", [], ["Restart laptop/PC lalu scan ulang."]))
+        return out
+
+    def _build_diagnosis(self):
+        findings = self._diag_battery() + self._diag_events() + self._diag_hardware()
+        if IS_WINDOWS and not is_admin():
+            findings.append(self._finding(SEV_INFO, "Aplikasi", "Berjalan di Standard Mode (bukan Administrator)", [
+                "Beberapa data terbatas: suhu CPU, detail baterai WMI, DISM, TPM."], [
+                "Klik kanan Bhikompair_Checker > Run as Administrator agar hasil audit lengkap."]))
+        findings.sort(key=lambda f: f["sev"])
+        self.audit_data["diagnosis"] = findings
+
+        counts = {s: sum(1 for f in findings if f["sev"] == s) for s in SEV_LABEL}
+        header = [
+            "=" * 78, "DIAGNOSIS & SOLUSI — Apa masalahnya, kenapa, dan bagaimana memperbaikinya", "=" * 78,
+            "Ringkasan: " + " | ".join(f"{SEV_LABEL[s]}: {counts[s]}" for s in SEV_LABEL), "",
+        ]
+        segments = [("\n".join(header) + "\n", None)]
+        if not findings:
+            segments.append(("Belum ada data. Jalankan pemeriksaan terlebih dahulu.\n", None))
+        for i, f in enumerate(findings, 1):
+            segments.append((f"{i}. [{SEV_LABEL[f['sev']]}] {f['area']} — {f['title']}\n", f"s{f['sev']}"))
+            body = [f"     • {d}" for d in f["detail"] if d]
+            if f["solutions"]:
+                body.append("     Solusi:")
+                body += [f"       {n}) {s}" for n, s in enumerate(f["solutions"], 1)]
+            segments.append(("\n".join(body) + "\n\n" if body else "\n", None))
+        self.audit_data["diagnosis_text"] = "".join(s for s, _ in segments)
+
+        def _render():
+            self.txt_diag.delete("1.0", "end")
+            for text, tag in segments:
+                self.txt_diag.insert("end", text, tag) if tag else self.txt_diag.insert("end", text)
+        self.root.after(0, _render)
+
     # ---------------- RUN ALL & EXPORT ----------------
     def run_all_scans(self):
         def _seq():
+            self._set_status("Menjalankan semua pemeriksaan...", busy=True)
             self._do_scan_specs_and_battery()
             self._do_scan_damage_and_drivers()
             self._do_scan_architecture_and_os()
             self._compute_overall_health()
-            self._set_status("Semua pemeriksaan selesai! Lihat Skor Kesehatan di atas.", busy=False)
-        threading.Thread(target=_seq, daemon=True).start()
+            self._build_diagnosis()
+            self._set_status("Semua pemeriksaan selesai! Lihat Skor di atas & Tab 5 'Diagnosis & Solusi'.", busy=False)
+            self.root.after(0, lambda: self.notebook.select(self.tab_diag))
+        self._run_task(_seq)
 
     def export_report(self, fmt: str):
         ext = ".html" if fmt == "html" else ".txt"
@@ -1227,12 +2064,21 @@ class LaptopAuditorApp:
         audit_txt = self.txt_audit.get("1.0", "end").strip()
         os_txt = self.txt_os.get("1.0", "end").strip()
         notes_txt = self.txt_notes.get("1.0", "end").strip()
+        diag_txt = self.txt_diag.get("1.0", "end").strip()
         checks = "\n".join(f"[{'X' if v.get() else ' '}] {lbl}" for lbl, v in self.checklist_vars)
 
+        try:
+            self._write_report(path, fmt, hs, score_txt, specs_txt, audit_txt, os_txt, diag_txt, checks, notes_txt)
+        except OSError as e:
+            messagebox.showerror("Export Gagal", f"Tidak bisa menyimpan laporan:\n{e}")
+            return
+        messagebox.showinfo("Export Berhasil", f"Laporan disimpan ke:\n{path}")
+
+    def _write_report(self, path, fmt, hs, score_txt, specs_txt, audit_txt, os_txt, diag_txt, checks, notes_txt):
         if fmt == "txt":
             header_txt = "Bhikompair_Checker | Owner by BHIKOMPAIR\nWaktu: " + datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             with open(path, "w", encoding="utf-8") as f:
-                f.write("\n\n".join([header_txt, score_txt, specs_txt, audit_txt, os_txt, "=== CHECKLIST ===\n" + checks, "=== CATATAN ===\n" + notes_txt]))
+                f.write("\n\n".join([header_txt, score_txt, diag_txt, specs_txt, audit_txt, os_txt, "=== CHECKLIST ===\n" + checks, "=== CATATAN ===\n" + notes_txt]))
         else:
             import html as h
             html_doc = f"""<!DOCTYPE html><html lang="id"><head><meta charset="utf-8"><title>Bhikompair_Checker — Laporan Audit</title>
@@ -1242,16 +2088,17 @@ class LaptopAuditorApp:
 pre{{background:#f1f5f9;padding:12px;border-radius:6px;overflow-x:auto;font-family:Consolas,monospace;font-size:13px}}</style>
 </head><body><h1>Bhikompair_Checker — Laporan Audit Perangkat</h1><p><strong>Owner by BHIKOMPAIR</strong> | Waktu: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</p>
 <div class="score"><h2>{h.escape(str(hs.get('score', '--')))}% — {h.escape(str(hs.get('verdict', 'Belum diaudit')))}</h2><p>{h.escape(str(hs.get('detail', '-')))}</p></div>
+<div class="card"><h2>Diagnosis &amp; Solusi</h2><pre>{h.escape(diag_txt)}</pre></div>
 <div class="card"><h2>1. Hardware, RAM, Baterai & Jaringan</h2><pre>{h.escape(specs_txt)}</pre></div>
 <div class="card"><h2>2. Audit Overheat, Disk, Driver & Windows</h2><pre>{h.escape(audit_txt)}</pre></div>
 <div class="card"><h2>3. Arsitektur & Rekomendasi Windows</h2><pre>{h.escape(os_txt)}</pre></div>
 <div class="card"><h2>4. Checklist & Catatan</h2><pre>{h.escape(checks + chr(10)*2 + notes_txt)}</pre></div></body></html>"""
             with open(path, "w", encoding="utf-8") as f:
                 f.write(html_doc)
-        messagebox.showinfo("Export Berhasil", f"Laporan disimpan ke:\n{path}")
 
 
 def main():
+    multiprocessing.freeze_support()  # wajib untuk Stress CPU multi-proses di versi .exe (PyInstaller)
     root = tk.Tk()
     LaptopAuditorApp(root)
     root.mainloop()

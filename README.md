@@ -1,4 +1,4 @@
-# Bhikompair_Checker (v2.3) — Owner by BHIKOMPAIR
+# Bhikompair_Checker (v2.4) — Owner by BHIKOMPAIR
 
 **Bhikompair_Checker** adalah aplikasi diagnostik desktop berbasis Python (tanpa dependensi library eksternal) untuk membantu pengecekan laptop *second*, PC Desktop, audit kerusakan sistem, deteksi kondisi mengkhawatirkan, serta analisis arsitektur untuk rekomendasi instal ulang Windows.
 
@@ -24,7 +24,13 @@
 4. **Analisis Arsitektur & Rekomendasi Windows (Tab 3)**:
    - Membaca arsitektur CPU (`x64`, `ARM64`, `x86`), mode firmware (`UEFI` vs `Legacy BIOS`), `Secure Boot`, `TPM 2.0`, RAM, dan status SSD untuk menentukan versi Windows terbaik serta skema partisi Rufus (`GPT` atau `MBR`).
 5. **Lookup Online (Tombol 🌐 Cari Info / Driver Online)**: Membuka pencarian cepat halaman driver resmi vendor, spesifikasi maksimal upgrade RAM, dan detail prosesor sesuai model yang terbaca otomatis.
-6. **Checklist Transaksi & Export Laporan (Tab 4)**: Checklist pemeriksaan fisik manual dan export hasil audit ke format **HTML** atau **TXT** dengan identitas **Bhikompair_Checker | Owner by BHIKOMPAIR**.
+6. **Diagnosis & Solusi (Tab 5) — baru di v2.4**: setiap masalah dijelaskan *apa*, *kemungkinan penyebab*, dan *langkah solusi*, diurutkan dari 🔴 KRITIS sampai ✅ OK:
+   - **Event Log terlalu banyak**: dipilah per sumber (Hardware / Driver / Windows / *noise* yang aman diabaikan), lengkap dengan penyumbang terbesar dan solusinya.
+   - **Blue Screen**: kode BugCheck (mis. `0x124 WHEA_UNCORRECTABLE_ERROR`) beserta arti & solusinya.
+   - **Mati mendadak (Kernel-Power 41)**: dibedakan antara BSOD dan daya putus; dikaitkan dengan baterai drop bila kesehatan baterai rendah.
+   - **Baterai**: tingkat keausan, *cycle count*, *part number* untuk membeli baterai pengganti, charger tercolok tapi tidak mengisi, serta tips perawatan.
+   - Tanda **Event Log pernah dihapus** (penting saat membeli unit second).
+7. **Checklist Transaksi & Export Laporan (Tab 4)**: Checklist pemeriksaan fisik manual dan export hasil audit ke format **HTML** atau **TXT** dengan identitas **Bhikompair_Checker | Owner by BHIKOMPAIR**.
 
 ---
 
@@ -43,17 +49,17 @@
 
 ## 3. Cara Menyiapkan Versi Portable (`.exe` Tanpa Python)
 
-1. Simpan `laptop_auditor.py` dan `build_portable_exe.txt` dalam **satu folder yang sama**.
-2. Ubah nama `build_portable_exe.txt` menjadi `build_portable_exe.bat`.
-3. Klik dua kali `build_portable_exe.bat` (jika Python belum terpasang, ketik `Y` untuk instal otomatis via `winget`).
-4. Salin file **`dist\Bhikompair_Checker.exe`** ke flashdisk untuk dijalankan di laptop/PC mana saja tanpa perlu instal Python.
+1. Simpan `laptop_auditor.py` dan `build_portable_exe.bat` dalam **satu folder yang sama**.
+2. Klik dua kali `build_portable_exe.bat` (jika Python belum terpasang, ketik `Y` untuk instal otomatis via `winget`).
+3. Salin file **`dist\LaptopAuditor.exe`** ke flashdisk untuk dijalankan di laptop/PC mana saja tanpa perlu instal Python.
 
 ---
 
 ## 4. Cara Menggunakan di Lapangan
 
-1. Klik kanan **`Bhikompair_Checker.exe`** → **Run as Administrator**.
+1. Klik kanan **`LaptopAuditor.exe`** → **Run as Administrator**.
 2. Klik **▶ Jalankan Semua Pemeriksaan** untuk melihat **Skor Kesehatan (%)** dan peringatan dini.
 3. Lakukan tes fisik (**Layar**, **Keyboard**, **Speaker**, **Wi-Fi**, **Stress CPU**) di Tab 1.
 4. Periksa Tab 2 & Tab 3 untuk audit kerusakan tersembunyi serta rekomendasi instal ulang Windows.
-5. Lengkapi Tab 4 lalu klik **💾 Export HTML** atau **📄 Export TXT** untuk menyimpan laporan.
+5. Buka **Tab 5 (Diagnosis & Solusi)** untuk penjelasan setiap masalah beserta cara memperbaikinya.
+6. Lengkapi Tab 4 lalu klik **💾 Export HTML** atau **📄 Export TXT** untuk menyimpan laporan.
